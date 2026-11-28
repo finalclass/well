@@ -11,6 +11,11 @@ let quote_id name =
 let quote_string value =
   "'" ^ String.concat "''" (String.split_on_char '\'' value) ^ "'"
 
+open struct
+  let same_column_name a b =
+    String.equal (String.lowercase_ascii a) (String.lowercase_ascii b)
+end
+
 (* ── Schema types ─────────────────────────────────────────────────── *)
 
 (** A column definition in a table schema. *)
@@ -138,22 +143,22 @@ let diff ?(database = default_database) db =
       let db_cols = get_db_columns db tbl.name in
       let adds =
         List.filter_map (fun col ->
-          if not (List.exists (fun dc -> dc.cname = col.cname) db_cols) then
+          if not (List.exists (fun dc -> same_column_name dc.cname col.cname) db_cols) then
             Some (Add_column { table = tbl.name; column = col })
           else None
         ) tbl.columns
       in
       let extras =
         List.filter_map (fun dc ->
-          if dc.cname <> "id" &&
-             not (List.exists (fun c -> c.cname = dc.cname) tbl.columns) then
+          if not (same_column_name dc.cname "id") &&
+             not (List.exists (fun c -> same_column_name c.cname dc.cname) tbl.columns) then
             Some (Extra_column { table = tbl.name; column_name = dc.cname })
           else None
         ) db_cols
       in
       let mismatches =
         List.filter_map (fun col ->
-          match List.find_opt (fun dc -> dc.cname = col.cname) db_cols with
+          match List.find_opt (fun dc -> same_column_name dc.cname col.cname) db_cols with
           | Some dc when String.uppercase_ascii dc.sqlite_type <>
                           String.uppercase_ascii col.sqlite_type ->
               Some (Type_mismatch { table = tbl.name; column = col.cname;
@@ -203,7 +208,7 @@ let migrate_tables db tables =
       let db_cols = get_db_columns db tbl.name in
       (* ADD COLUMN for new fields *)
       List.iter (fun col ->
-        if not (List.exists (fun dc -> dc.cname = col.cname) db_cols) then begin
+        if not (List.exists (fun dc -> same_column_name dc.cname col.cname) db_cols) then begin
           let default = match String.uppercase_ascii col.sqlite_type with
             | "INTEGER" -> "0" | "REAL" -> "0.0" | _ -> "''"
           in
@@ -217,14 +222,14 @@ let migrate_tables db tables =
       ) tbl.columns;
       (* WARN about columns in DB but not in code *)
       List.iter (fun dc ->
-        if dc.cname <> "id" &&
-           not (List.exists (fun c -> c.cname = dc.cname) tbl.columns) then
+        if not (same_column_name dc.cname "id") &&
+           not (List.exists (fun c -> same_column_name c.cname dc.cname) tbl.columns) then
           Log.log ~level:"warn" "schema drift: %s.%s in db but not in code"
             tbl.name dc.cname
       ) db_cols;
       (* WARN about type mismatches *)
       List.iter (fun col ->
-        match List.find_opt (fun dc -> dc.cname = col.cname) db_cols with
+        match List.find_opt (fun dc -> same_column_name dc.cname col.cname) db_cols with
         | Some dc when String.uppercase_ascii dc.sqlite_type <>
                         String.uppercase_ascii col.sqlite_type ->
             Log.log ~level:"warn" "schema drift: %s.%s is %s in db but %s in code"

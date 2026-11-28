@@ -145,6 +145,23 @@ let () =
     );
 
     describe "auto_migrate" (fun () ->
+      it "recognizes existing columns regardless of ASCII case" (fun () ->
+        let db = Sqlite3.db_open ":memory:" in
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.db_close db))
+          (fun () ->
+            ignore (Well.Db.exec db
+              "CREATE TABLE test_users (ID INTEGER PRIMARY KEY, NAME TEXT NOT NULL, EMAIL TEXT NOT NULL, ACTIVE INTEGER NOT NULL)" []);
+            ignore (Well.Db.exec db
+              "INSERT INTO test_users VALUES (1, 'Alice', 'alice@example.com', 1)" []);
+            let logs = capture_logs (fun () ->
+              Well.Db.auto_migrate db;
+              Well.Db.auto_migrate db) in
+            expect (logs = []) |> to_be_true;
+            expect (Well.Db.diff db = []) |> to_be_true;
+            let names = Well.Db.query db "SELECT name FROM test_users WHERE id = 1" []
+              (fun row -> row.text 0) in
+            expect (names = ["Alice"]) |> to_be_true));
       it "creates a table with a compound primary key" (fun () ->
         with_memory_pool "ledger.sqlite" (fun db ->
           expect (table_exists db "test_ledger") |> to_be_true;
