@@ -59,7 +59,7 @@ let tables_in database =
 (** Check whether a table exists in the database. *)
 let table_exists db table_name =
   let sql =
-    "SELECT 1 FROM sqlite_master WHERE type='table' AND name="
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name COLLATE NOCASE="
     ^ quote_string table_name
   in
   let found = ref false in

@@ -145,6 +145,29 @@ let () =
     );
 
     describe "auto_migrate" (fun () ->
+      it "adds a missing column to a table whose name differs in ASCII case" (fun () ->
+        let db = Sqlite3.db_open ":memory:" in
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.db_close db))
+          (fun () ->
+            ignore (Well.Db.exec db
+              "CREATE TABLE TEST_USERS (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)" []);
+            ignore (Well.Db.exec db
+              "INSERT INTO TEST_USERS VALUES (1, 'Alice', 'alice@example.com')" []);
+            let reports_only_missing_column =
+              match Well.Db.diff db with
+              | [Well.Db.Add_column { table = "test_users"; column }] ->
+                  column.cname = "active"
+              | _ -> false
+            in
+            expect reports_only_missing_column |> to_be_true;
+            Well.Db.auto_migrate db;
+            expect (Well.Db.diff db = []) |> to_be_true;
+            let users = Well.Db.query db "SELECT name, email, active FROM TEST_USERS" []
+              (fun row -> row.text 0, row.text 1, row.int 2) in
+            expect (users = ["Alice", "alice@example.com", 0]) |> to_be_true;
+            expect (capture_logs (fun () -> Well.Db.auto_migrate db) = [])
+            |> to_be_true));
       it "recognizes existing columns regardless of ASCII case" (fun () ->
         let db = Sqlite3.db_open ":memory:" in
         Fun.protect
