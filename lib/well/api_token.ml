@@ -97,6 +97,10 @@ let run ~fresh_session ~authorize next req verify token =
   in
   match result with
   | Error () ->
+      ( try Log.log ~level:"error" "API token verification failed" with
+      | Sys_error _
+       |Unix.Unix_error _ ->
+          () ) ;
       json (`Assoc [("error", `String "API token verification unavailable")])
       |> status 503
   | Ok None -> reject ()

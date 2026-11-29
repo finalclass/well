@@ -142,6 +142,7 @@ Uwierzytelnij żądanie API
     (END 401 bez wykonania handlera)
   [Zweryfikuj token przez aplikację]
   <weryfikacja niedostępna>
+    [Zapisz błąd weryfikatora w logu serwera]
     (END 503 bez wykonania handlera)
   <token odrzucony albo pusty user_id>
     (END 401 bez wykonania handlera)
@@ -166,6 +167,8 @@ Opcjonalny predykat `applies_to` jawnie ogranicza integrację do wybranych
 zachowują wcześniejszą obsługę sesji i CSRF. Pozwala to aplikacji zachować
 oddzielny istniejący protokół Bearer session ID w wyznaczonym API.
 Wyjątki weryfikatora dają ogólny komunikat 503, bez treści wyjątku.
+Wpis w logu ma poziom `error` i stały komunikat. Wpis pomija treść wyjątku,
+wartość tokenu, dane sesji i dane żądania.
 
 Opcjonalny `authorize` domyślnie zwraca true. Jest wywoływany po poprawnej
 weryfikacji Bearera, przed dowolnym handlerem HTTP, również RPC, REST,
@@ -333,7 +336,8 @@ API token (`make api-token-test`):
   401, WWW-Authenticate Bearer i handler nieuruchomiony.
 - Odwołanie/wygaśnięcie/nieaktywny właściciel symulowane przez weryfikator:
   kolejne żądanie dostaje 401; każdorazowa weryfikacja.
-- Wyjątek weryfikatora: 503 bez treści wyjątku; brak fallbacku.
+- Wyjątek weryfikatora: ogólna odpowiedź 503 bez fallbacku oraz jeden wpis
+  w logu serwera zgodny z kontraktem.
 - Domyślny `authorize` zachowuje dotychczasowe działanie. Jawny callback
   widzi właściciela i dane tokenu; jego false i wyjątek blokują handler bez
   skutków ubocznych, odpowiednio przez 403 i 503, również na RPC i CAP.

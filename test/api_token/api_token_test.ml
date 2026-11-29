@@ -135,7 +135,16 @@ let () =
     ((run (authorization "alice") unexpected).r_status = 401) ;
   active := true ;
   check "verified per request" (!calls >= 4) ;
+  Well.Log.start_buffering () ;
   let failure = run (cookie :: authorization "verifier-failure") unexpected in
+  let verifier_log = Well.Log.flush_buffer () in
+  check
+    "verifier failure produces one redacted error log entry"
+    ( match String.split_on_char ' ' verifier_log with
+    | "[well]" :: _date :: _time :: message ->
+        String.concat " " message = "[error] API token verification failed\n"
+    | _ -> false ) ;
+  check "verifier failure does not fall back" (not !executed) ;
   check "verifier failure closed" (failure.r_status = 503) ;
   check
     "verifier exception redacted"
