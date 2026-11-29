@@ -990,34 +990,25 @@ let handle_connection flow _addr =
   in
   let req_count = ref 0 in
   let max_reqs = !_max_requests_per_connection in
-  let rec ka_loop first =
-    if first then begin
+  let rec ka_loop () =
+    let got_data =
+      try
+        _with_ka_timeout !_keep_alive_timeout (fun () ->
+          Eio.Buf_read.ensure reader 1);
+        true
+      with _ -> false
+    in
+    if got_data then begin
       incr req_count;
       match dispatch_request () with
       | `Close -> do_close ()
       | `KeepAlive ->
           if !req_count >= max_reqs then do_close ()
-          else ka_loop false
-    end else begin
-      let got_data =
-        try
-          _with_ka_timeout !_keep_alive_timeout (fun () ->
-            ignore (Eio.Buf_read.peek reader));
-          true
-        with _ -> false
-      in
-      if got_data then begin
-        incr req_count;
-        match dispatch_request () with
-        | `Close -> do_close ()
-        | `KeepAlive ->
-            if !req_count >= max_reqs then do_close ()
-            else ka_loop false
-      end else
-        do_close ()
-    end
+          else ka_loop ()
+    end else
+      do_close ()
   in
-  (try ka_loop true
+  (try ka_loop ()
    with
   | Body_too_large ->
       (try

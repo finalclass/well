@@ -1,0 +1,15 @@
+(executable
+ (name idle_connection_server)
+ (modules idle_connection_server)
+ (libraries well mirage-crypto-rng.unix))
+
+(executable
+ (name idle_connection_test)
+ (modules idle_connection_test)
+ (libraries unix))
+
+(rule
+ (alias runtest)
+ (deps idle_connection_server.exe)
+ (action
+  (run %{exe:idle_connection_test.exe} %{exe:idle_connection_server.exe})))
