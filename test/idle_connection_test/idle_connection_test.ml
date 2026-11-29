@@ -148,20 +148,21 @@ let succeeded = function
       String.length text >= 12 && String.sub text 0 12 = "HTTP/1.1 200"
   | No_response -> false
 
-type ending = Closed_after of float | Hung
+type ending = Closed_after of float | Received_data | Hung
 
 let await_close socket =
   let started = Unix.gettimeofday () in
   let chunk = Bytes.create 1 in
   let elapsed () = Unix.gettimeofday () -. started in
   match Unix.read socket chunk 0 1 with
-  | _ -> Closed_after (elapsed ())
+  | 0 -> Closed_after (elapsed ())
+  | _ -> Received_data
   | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> Hung
   | exception Unix.Unix_error _ -> Closed_after (elapsed ())
 
 let closed_within seconds = function
   | Closed_after elapsed -> elapsed < seconds
-  | Hung -> false
+  | Received_data | Hung -> false
 
 let connection_without_request_is_closed port =
   let socket = open_connection port in
