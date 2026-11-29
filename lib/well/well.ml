@@ -694,8 +694,24 @@ let handle_connection flow _addr =
     close_flow ()
   in
   let parse_incoming () =
-    let meth, raw_path = parse_request_line reader in
-    let hdrs = parse_headers reader in
+    let clock = Env.mono_clock () in
+    let deadline =
+      match Mtime.add_span (Eio.Time.Mono.now clock) Mtime.Span.(30 * s) with
+      | Some deadline -> deadline
+      | None -> raise Eio.Time.Timeout
+    in
+    let meth, raw_path, hdrs =
+      Eio.Fiber.first
+        (fun () ->
+          Eio.Time.Mono.sleep_until clock deadline;
+          raise Eio.Time.Timeout)
+        (fun () ->
+          let meth, raw_path = parse_request_line reader in
+          let hdrs = parse_headers reader in
+          if Mtime.compare (Eio.Time.Mono.now clock) deadline >= 0 then
+            raise Eio.Time.Timeout;
+          (meth, raw_path, hdrs))
+    in
     let query_params =
       parse_query raw_path
       |> List.map (fun (k, v) -> (Url.decode k, Url.decode v))

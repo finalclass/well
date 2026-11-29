@@ -106,6 +106,17 @@ Po jednym dekodowaniu parametru celem jest
 Aplikacja może użyć `~login_path:"/logowanie"` i
 `~return_param:"redirect"`.
 
+### Odczyt rozpoczętego żądania HTTP
+
+Na głównej ścieżce HTTP serwera Well pierwsze i każde kolejne żądanie
+ma wspólną regułę odczytu. Od udostępnienia parserowi pierwszego bajtu
+żądania do odczytania pustego wiersza po nagłówkach obowiązuje jeden limit
+30 sekund mierzony zegarem monotonicznym. Odczyt kolejnych bajtów
+nie przesuwa terminu. Po jego upływie Well przerywa odczyt, zamyka
+połączenie i zwalnia jego zasoby. Do dalszej obsługi przechodzi żądanie,
+którego nagłówki odebrano w terminie. Dalsza obsługa zwykłego żądania
+HTTP, wraz z odczytem ciała, ma osobny limit `Well.request_timeout`.
+
 ### Diagnostyka HTTP
 
 `GET /health`, `GET /ready` i `GET /metrics` wymagają bieżącego
@@ -303,6 +314,16 @@ Lista CORS nie osłabia CSRF: POST z dozwolonej obcej origin i tak dostaje
 ## Verification strategy
 
 Krytyczne (testy HTTP / unit middleware):
+
+Odczyt rozpoczętego żądania HTTP [test]:
+
+- Na pierwszym żądaniu zatrzymaj odczyt przed końcem linii żądania,
+  a na kolejnym żądaniu keep-alive przed końcem nagłówków. W obu
+  przypadkach sprawdź zamknięcie połączenia przed wykonaniem handlera,
+  także przy częściowych odczytach, oraz możliwość obsłużenia nowego
+  połączenia po zwolnieniu miejsca w limicie.
+- Dokończ poprawne pierwsze i kolejne żądanie w terminie na jednym
+  połączeniu. Sprawdź odpowiedzi handlera dla obu żądań.
 
 Powrót po logowaniu:
 

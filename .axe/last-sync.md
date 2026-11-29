@@ -1,3 +1,40 @@
+# axe sync — termin odczytu nagłówków HTTP — DG #1349 — 2026-11-29
+
+Zatwierdzona delta w `lib/well/SERVICE.md` obejmuje pierwsze i kolejne
+rozpoczęte żądanie HTTP. Lokalny test uruchamia `Well.run` na interfejsie
+loopback. Sprawdza zamknięcie obu niekompletnych żądań około 30. sekundy,
+odpowiedzi dla poprawnych żądań i ponowną dostępność miejsc w limicie
+połączeń. Odbiór obejmuje także pierwsze żądanie po 32 sekundach oczekiwania
+na wysłanie pierwszego bajtu. Po zmianie DG #1216 konfiguracja serwera
+testowego pozwala czekać na pierwszy bajt przez 45 sekund.
+
+## Weryfikacja
+
+- `make check`, `make build`, `git diff --check` — exit 0.
+- `dune test test/request_header_deadline_test test/http_test test/hardening_test test/production_test test/drain_test test/worker_failure_test` — exit 0.
+- `ocamlformat --check test/request_header_deadline_test/request_header_deadline_test.ml` — exit 0.
+- `make test` — exit 2. Trzy błędy odtworzone na bazie 0552b8b.
+  `oauth_provider_test` kończy się wyjątkiem `Not_found`, a
+  `cmd_effects_test` i `props_parse_test` zgłaszają brak prymitywu
+  `caml_pure_js_expr`.
+- `dune test --force test/oauth_provider_test test/cmd_effects_test test/props_parse_test test/request_header_deadline_test`
+  z `lib/well/well.ml` z bazy — exit 1. Nowy test wykrył brak zamknięcia
+  zarówno pierwszego żądania, jak i kolejnego żądania keep-alive.
+  Po przywróceniu poprawki test kontraktu przeszedł.
+- Przegląd kodu — GPT-6.2 Sol (high), dwie rundy, zatwierdzony.
+- Na bazie `4f4c29a` ponowiono build, kontrolę typów i testy HTTP, w tym
+  test nagłówków oraz dziewięć sprawdzeń `idle_connection_test` — exit 0.
+  Pełne `make test` ponownie zgłosiło te same trzy błędy (exit 2).
+  Logi ponownego odbioru w `/tmp/well-header-rebase.XQv4pm/`.
+
+Lokalne logi odbioru w `/tmp/well-header-checks.2yCBDV/` i
+`/tmp/well-header-baseline-fast.PtL2kG/test`. Od zapisu zatwierdzonego
+diffu do końca weryfikacji upłynęło około 7 minut. Istniejący snapshot
+`lib/well/SERVICE.md` w freeze obejmuje wcześniejszą wersję specyfikacji.
+Odbiór dotyczy zatwierdzonego diffu dla DG #1349.
+
+---
+
 # axe sync — Well.Civil_clock — #3 — 2026-10-08
 
 Zatwierdzona specyfikacja: commit fcd3f44 oraz polecenie użytkownika
