@@ -552,7 +552,8 @@ let request_id (req : request) =
 exception Keep_alive_timeout
 
 let _with_ka_timeout t f = Env.with_timeout t f
-let _keep_alive_timeout = ref 5.0
+let _default_keep_alive_timeout = 5.0
+let _keep_alive_timeout = ref _default_keep_alive_timeout
 let _request_timeout = ref 30.0
 
 (** Set the keep-alive timeout in seconds between requests on the same connection. Default is 5.0. *)
@@ -990,11 +991,14 @@ let handle_connection flow _addr =
   in
   let req_count = ref 0 in
   let max_reqs = !_max_requests_per_connection in
-  let rec ka_loop () =
+  let first_request_timeout =
+    if !_keep_alive_timeout > 0.0 then !_keep_alive_timeout
+    else _default_keep_alive_timeout
+  in
+  let rec ka_loop wait =
     let got_data =
       try
-        _with_ka_timeout !_keep_alive_timeout (fun () ->
-          Eio.Buf_read.ensure reader 1);
+        _with_ka_timeout wait (fun () -> Eio.Buf_read.ensure reader 1);
         true
       with _ -> false
     in
@@ -1004,11 +1008,11 @@ let handle_connection flow _addr =
       | `Close -> do_close ()
       | `KeepAlive ->
           if !req_count >= max_reqs then do_close ()
-          else ka_loop ()
+          else ka_loop !_keep_alive_timeout
     end else
       do_close ()
   in
-  (try ka_loop ()
+  (try ka_loop first_request_timeout
    with
   | Body_too_large ->
       (try

@@ -29,16 +29,20 @@ let free_port () =
   Unix.close socket;
   port
 
-let start server =
+let start server keep_alive =
   let directory = Filename.temp_dir "well-idle-connection" "" in
   Unix.chdir directory;
   let port = free_port () in
   let log = Unix.openfile "server.log" [O_CREAT; O_WRONLY; O_TRUNC] 0o644 in
   let pid =
-    Unix.create_process server [| server; string_of_int port |] Unix.stdin
-      log log
+    Unix.create_process server
+      [| server; string_of_int port; keep_alive |]
+      Unix.stdin log log
   in
   Unix.close log;
+  (directory, pid, port)
+
+let await_ready port =
   let deadline = Unix.gettimeofday () +. 30.0 in
   let rec await () =
     match connect port with
@@ -49,8 +53,44 @@ let start server =
     | None -> failwith "server did not start"
   in
   await ();
-  Unix.sleepf 1.5;
-  (pid, port)
+  Unix.sleepf 1.5
+
+let rec remove_tree path =
+  match Unix.lstat path with
+  | { Unix.st_kind = Unix.S_DIR; _ } ->
+      Array.iter
+        (fun entry -> remove_tree (Filename.concat path entry))
+        (Sys.readdir path);
+      Unix.rmdir path
+  | _ -> Unix.unlink path
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+
+let print_server_log directory =
+  match open_in_bin (Filename.concat directory "server.log") with
+  | channel ->
+      prerr_string (In_channel.input_all channel);
+      close_in channel
+  | exception Sys_error _ -> ()
+
+let with_server server ~keep_alive scenarios =
+  let origin = Sys.getcwd () in
+  let failures_before = !fail in
+  let directory, pid, port = start server keep_alive in
+  let finish ~failed =
+    (try Unix.kill pid Sys.sigterm with Unix.Unix_error _ -> ());
+    (try ignore (Unix.waitpid [] pid) with Unix.Unix_error _ -> ());
+    if failed then print_server_log directory;
+    Unix.chdir origin;
+    remove_tree directory
+  in
+  match
+    await_ready port;
+    scenarios port
+  with
+  | () -> finish ~failed:(!fail > failures_before)
+  | exception exn ->
+      finish ~failed:true;
+      raise exn
 
 let open_connection port = Option.get (connect port)
 
@@ -168,24 +208,37 @@ let new_client_is_answered_while_idle_connections_fill_the_workers port =
   Unix.close socket;
   List.iter Unix.close idle
 
+let first_request_shortly_after_connecting_is_answered port =
+  let socket = open_connection port in
+  Unix.sleepf 0.2;
+  send_get socket "/answer";
+  check "with a zero keep-alive timeout the first request is still answered"
+    (succeeded (read_response socket));
+  check "with a zero keep-alive timeout a connection idle after its response is closed"
+    (closed_within 1.0 (await_close socket));
+  Unix.close socket
+
+let connection_without_request_is_closed_by_default port =
+  let socket = open_connection port in
+  check
+    "with a zero keep-alive timeout a connection that never sends a request is closed by the default limit"
+    (closed_within 8.0 (await_close socket));
+  Unix.close socket
+
 let () =
   let server =
     let path = Sys.argv.(1) in
     if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
     else path
   in
-  let pid, port = start server in
-  connection_without_request_is_closed port;
-  connection_idle_after_response_is_closed port;
-  next_request_within_timeout_is_answered port;
-  request_longer_than_timeout_is_answered port;
-  new_client_is_answered_while_idle_connections_fill_the_workers port;
-  Unix.kill pid Sys.sigterm;
-  ignore (Unix.waitpid [] pid);
-  if !fail > 0 then begin
-    let channel = open_in_bin "server.log" in
-    prerr_string (In_channel.input_all channel);
-    close_in channel
-  end;
+  with_server server ~keep_alive:"1.0" (fun port ->
+    connection_without_request_is_closed port;
+    connection_idle_after_response_is_closed port;
+    next_request_within_timeout_is_answered port;
+    request_longer_than_timeout_is_answered port;
+    new_client_is_answered_while_idle_connections_fill_the_workers port);
+  with_server server ~keep_alive:"0.0" (fun port ->
+    first_request_shortly_after_connecting_is_answered port;
+    connection_without_request_is_closed_by_default port);
   Printf.printf "idle connection tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)
