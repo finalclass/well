@@ -2,11 +2,15 @@
 
 Stock [ocamlformat-mlx](https://github.com/ocaml-mlx/ocamlformat-mlx) rejects Well JSX
 attribute names that are OCaml keywords (`type=`, `for=`) or HTML names with `-` / `:`
-(`aria-label`, `data-id`). Build and typecheck still work via `well-mlx-pp`; only the
-formatter / ocamllsp format-on-save path breaks.
+(`aria-label`, `data-id`), and rewrites `value=value` / `href=(href)` on lowercase HTML
+tags into punned `value` / `href` (which `well-mlx-pp` compiles as boolean HTML
+attributes instead of reading the OCaml variable). Build and typecheck still work via
+`well-mlx-pp`; only the formatter / ocamllsp format-on-save path breaks.
 
 This directory ships lexer patches (same idea as `well_mlx_pp/lexer.mll`: track open JSX
-tags and treat attr names as plain `LIDENT`) plus `build.sh`.
+tags and treat attr names as plain `LIDENT`), an `Fmt_ast.ml` patch that preserves explicit
+`attr=attr` on lowercase HTML tags while keeping boolean attrs (`defer`) and component
+punning (`<Layout ctx>`), plus `build.sh` and `test.sh`.
 
 ## Build & install
 

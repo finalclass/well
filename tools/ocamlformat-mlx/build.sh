@@ -52,6 +52,8 @@ cp -a "$SRC"/. "$WORK"/
 # Patches are git-style a/ b/ — apply with -p1 from WORK root
 apply_one() {
   local patch="$1"
+  local marker_file="$2"
+  local marker="$3"
   log "apply $(basename "$patch")"
   # Try -p1 (a/vendor...), then -p0 (vendor...)
   if patch -p1 --forward --dry-run -d "$WORK" <"$patch" >/dev/null 2>&1; then
@@ -60,7 +62,7 @@ apply_one() {
     patch -p0 --forward -d "$WORK" <"$patch"
   else
     # already applied?
-    if grep -q 'jsx_open_tag' "$WORK/vendor/parser-extended/lexer.mll" 2>/dev/null; then
+    if grep -q "$marker" "$WORK/$marker_file" 2>/dev/null; then
       log "already patched, skip $(basename "$patch")"
       return 0
     fi
@@ -69,8 +71,9 @@ apply_one() {
   fi
 }
 
-apply_one "$ROOT/parser-extended-lexer.patch"
-apply_one "$ROOT/parser-standard-lexer.patch"
+apply_one "$ROOT/parser-extended-lexer.patch" "vendor/parser-extended/lexer.mll" "jsx_open_tag"
+apply_one "$ROOT/parser-standard-lexer.patch" "vendor/parser-standard/lexer.mll" "jsx_open_tag"
+apply_one "$ROOT/fmt-ast-html-no-pun.patch" "lib/Fmt_ast.ml" "is_html_tag"
 
 log "dune build"
 (

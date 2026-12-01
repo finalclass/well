@@ -1,0 +1,25 @@
+--- a/lib/Fmt_ast.ml
++++ b/lib/Fmt_ast.ml
+@@ -2308,6 +2308,11 @@
+             | "createElement" -> make (String.concat ~sep:"." path)
+             | name -> make (Printf.sprintf "%s.%s" (String.concat ~sep:"." path) name)
+         in
++        let is_html_tag =
++          match e0.pexp_desc with
++          | Pexp_ident {txt=Lident _; _} -> true
++          | _ -> false
++        in
+         let props =
+           match props with
+           | [] -> str ""
+@@ -2315,7 +2320,9 @@
+             let fmt_labelled ?(prefix="") label e =
+               let flabel = str (Printf.sprintf "%s%s" prefix label.txt) in
+               match e.pexp_desc with
+-              | Pexp_ident {txt=Lident id; loc=_} when String.equal id label.txt ->
++              | Pexp_ident {txt=Lident id; loc=_}
++                when String.equal id label.txt
++                     && (not is_html_tag || Location.compare label.loc e.pexp_loc = 0) ->
+                 flabel
+               | _ ->
+                 if is_jsx_element e then
