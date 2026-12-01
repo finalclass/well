@@ -11,7 +11,7 @@ module Impl = struct
 
   let reserve ctx (req : Contract_data.Orders.ReserveRequest.t) =
     incr calls;
-    if !explode then failwith "boom";
+    if !explode || req.owner_id = "boom" then failwith "boom";
     if req.quantity <= 0 then
       Contract_data.Orders.ReserveResponse.Rejected
         (Contract_data.Orders.Problem.make
@@ -153,10 +153,13 @@ let wait_for_port () =
   loop ()
 
 let http_tests () =
+  let server_log = Filename.temp_file "contract-native-server" ".log" in
+  let log_fd = Unix.openfile server_log [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
   let pid =
     Unix.create_process Sys.executable_name
-      [| Sys.executable_name; "serve" |] Unix.stdin Unix.stdout Unix.stderr
+      [| Sys.executable_name; "serve" |] Unix.stdin log_fd Unix.stderr
   in
+  Unix.close log_fd;
   let ok = wait_for_port () in
   check "server came up" ok;
   if ok then begin
@@ -168,10 +171,25 @@ let http_tests () =
       (status = 400 && String.length body > 0
        && String.sub body 0 (min 10 (String.length body)) = {|{"error":"|});
     let status, _ = http_post "/rpc/Orders/nope" {|null|} in
-    check "HTTP unknown method -> 404" (status = 404)
+    check "HTTP unknown method -> 404" (status = 404);
+    let status, _ = http_post "/rpc/Orders/reserve" {|["boom",2,null]|} in
+    check "HTTP handler exception -> 500" (status = 500)
   end;
   Unix.kill pid Sys.sigterm;
-  ignore (Unix.waitpid [] pid)
+  ignore (Unix.waitpid [] pid);
+  if ok then begin
+    let log = In_channel.with_open_text server_log In_channel.input_all in
+    check "HTTP handler exception logged as error"
+      (try
+         ignore
+           (Str.search_forward
+              (Str.regexp_string
+                 {|[error] rpc Orders/reserve failed: Failure("boom")|})
+              log 0);
+         true
+       with Not_found -> false)
+  end;
+  Sys.remove server_log
 
 let () =
   if Array.length Sys.argv > 1 && Sys.argv.(1) = "serve" then begin

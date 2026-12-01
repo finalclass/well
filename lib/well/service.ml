@@ -190,13 +190,17 @@ let expose_http_routes () =
     | Some spec ->
       List.iter (fun (rpc : rpc_info) ->
         let path = Printf.sprintf "/rpc/%s/%s" name rpc.rname in
+        let server_error m =
+          Log.log ~level:"error" "rpc %s/%s failed: %s" name rpc.rname m;
+          { status = 500; body = error_body m }
+        in
         !_register_post_rpc path (fun ctx_wire body ->
           match call_drut spec rpc.rname ctx_wire body with
           | Ok text -> { status = 200; body = text }
           | Error (Drut_request_error m) -> { status = 400; body = error_body m }
           | Error (Drut_dispatch_error m) -> { status = 404; body = error_body m }
-          | Error (Drut_handler_error m) -> { status = 500; body = error_body m }
-          | Error (Drut_response_error m) -> { status = 500; body = error_body m })
+          | Error (Drut_handler_error m) -> server_error m
+          | Error (Drut_response_error m) -> server_error m)
       ) spec.drpcs
   ) !exposed_services
 
