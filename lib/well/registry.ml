@@ -233,7 +233,6 @@ let repair_legacy_indexes db (registry : t) =
 
 let list_rows ?(include_archived = false) (registry : t) =
   with_db @@ fun db ->
-  repair_legacy_indexes db registry ;
   let where =
     if registry.soft_delete && not include_archived
     then " WHERE is_archived = 0"
@@ -270,7 +269,6 @@ let find_row_on db (registry : t) id =
 
 let find_row (registry : t) id =
   with_db @@ fun db ->
-  repair_legacy_indexes db registry ;
   find_row_on db registry id
 
 let validate_on db (registry : t) ?id values =
@@ -321,7 +319,6 @@ let validate_on db (registry : t) ?id values =
 
 let validate (registry : t) ?id values =
   with_db @@ fun db ->
-  repair_legacy_indexes db registry ;
   validate_on db registry ?id values
 
 let write_mutex = Mutex.create ()

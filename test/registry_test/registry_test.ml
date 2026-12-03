@@ -173,6 +173,54 @@ let () =
           | Well.Registry.Saved id -> expect id |> to_equal_string a_id
           | Well.Registry.Invalid _ -> failwith "self update rejected") ) ;
 
+      it "does not drop legacy unique indexes during reads or validation"
+        (fun () ->
+          let r_id =
+            saved
+              (Well.Registry.save upgrade_registry
+                 (values ~name:"Read U" ~nip:"READ-1" ()))
+          in
+          let filename =
+            Well.Config.get_string ~default:"app.sqlite" "well.registry.db"
+          in
+          let raw = Well.Db.open_db ~filename () in
+          Fun.protect
+            ~finally:(fun () ->
+              ignore
+                (Well.Db.exec raw
+                   "DROP INDEX IF EXISTS \"idx_registry_upgrade_test_nip_unique\""
+                   []);
+              ignore (Sqlite3.db_close raw))
+            (fun () ->
+              ignore
+                (Well.Db.exec raw
+                   "CREATE UNIQUE INDEX IF NOT EXISTS \
+                    \"idx_registry_upgrade_test_nip_unique\" \
+                    ON \"registry_upgrade_test\" (\"nip\")"
+                   []) ;
+              let index_count () =
+                Well.Db.query_one raw
+                  "SELECT count(*) FROM sqlite_master WHERE type='index' \
+                   AND name='idx_registry_upgrade_test_nip_unique'"
+                  [] (fun row -> row.int 0)
+                |> Option.value ~default:0
+              in
+              expect (index_count () = 1) |> to_be_true;
+              let rows = Well.Registry.list_rows upgrade_registry in
+              expect
+                (List.exists (fun (row : Well.Registry.row) -> row.id = r_id) rows)
+              |> to_be_true;
+              expect (index_count () = 1) |> to_be_true;
+              expect (Option.is_some (Well.Registry.find_row upgrade_registry r_id))
+              |> to_be_true;
+              expect (index_count () = 1) |> to_be_true;
+              expect
+                (Well.Registry.validate upgrade_registry
+                   (values ~name:"Read Fresh" ~nip:"READ-2" ())
+                 = [])
+              |> to_be_true;
+              expect (index_count () = 1) |> to_be_true ) ) ;
+
       it "drops legacy unique indexes on upgrade without losing records"
         (fun () ->
           let u_id =
