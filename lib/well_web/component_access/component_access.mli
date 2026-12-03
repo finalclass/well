@@ -72,7 +72,8 @@ end
     - [msg] — re-enter update with this message (async bus hop)
     - [emit] — CustomEvent ["well-emit"] on host with [detail = emits]
       (typed payload). For a specific DOM event name use [emit_dom].
-    - [emit_dom] — CustomEvent [name] on host (optional detail)
+    - [emit_dom] — CustomEvent [name] on host (optional typed [dom_detail];
+      [String] and [Bool] are converted to JS values in EffectsManager)
     - [focus] — rAF + querySelector on host + [.focus()]
     - [batch] — run children in order (nested batch OK)
     - [perform] — call [run ~dispatch] with a live dispatch that publishes
@@ -84,11 +85,18 @@ end
       [let send ~addr (m : msg) = Cmd.send ~addr m].
 *)
 module Cmd : sig
+  type dom_detail =
+    | String of string
+    | Int of int
+    | Float of float
+    | Bool of bool
+    | Js of Bridge.value
+
   type ('msg, 'emits) t
   val none    : ('msg, 'emits) t
   val msg     : 'msg -> ('msg, 'emits) t
   val emit    : 'emits -> ('msg, 'emits) t
-  val emit_dom : name:string -> ?detail:'a -> unit -> ('msg, 'emits) t
+  val emit_dom : name:string -> ?detail:dom_detail -> unit -> ('msg, 'emits) t
   val focus   : string -> ('msg, 'emits) t
   val batch   : ('msg, 'emits) t list -> ('msg, 'emits) t
   val perform : (dispatch:('msg -> unit) -> unit) -> ('msg, 'emits) t
@@ -110,7 +118,7 @@ module Cmd : sig
     none:(unit -> unit) ->
     msg:('msg -> unit) ->
     emit:('emits -> unit) ->
-    emit_dom:(name:string -> detail:Obj.t option -> unit) ->
+    emit_dom:(name:string -> detail:dom_detail option -> unit) ->
     focus:(string -> unit) ->
     perform:((dispatch:('msg -> unit) -> unit) -> unit) ->
     send:(addr:string -> Obj.t -> unit) ->

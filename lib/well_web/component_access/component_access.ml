@@ -144,11 +144,18 @@ end
 module Vdom = Html
 
 module Cmd = struct
+  type dom_detail =
+    | String of string
+    | Int of int
+    | Float of float
+    | Bool of bool
+    | Js of Bridge.value
+
   type ('msg, 'emits) t =
     | None
     | Msg of 'msg
     | Emit of 'emits
-    | Emit_dom of string * Obj.t option
+    | Emit_dom of string * dom_detail option
     | Focus of string
     | Batch of ('msg, 'emits) t list
     | Perform of (dispatch:('msg -> unit) -> unit)
@@ -157,8 +164,7 @@ module Cmd = struct
   let none = None
   let msg m = Msg m
   let emit e = Emit e
-  let emit_dom ~name ?detail () =
-    Emit_dom (name, match detail with None -> None | Some d -> Some (Obj.repr d))
+  let emit_dom ~name ?detail () = Emit_dom (name, detail)
   let focus selector = Focus selector
   let batch cs = Batch cs
   let perform f = Perform f

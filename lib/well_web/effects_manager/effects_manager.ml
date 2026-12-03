@@ -27,7 +27,14 @@ let run_one ~instance_id (cmd : Component_access.cmd) =
         let payload =
           match detail with
           | None -> Bridge.inject Js_of_ocaml.Js.null
-          | Some d -> Bridge.inject (Obj.obj d)
+          | Some (Component_access.Cmd.String s) ->
+            Bridge.inject (Js_of_ocaml.Js.string s)
+          | Some (Component_access.Cmd.Int i) -> Bridge.inject i
+          | Some (Component_access.Cmd.Float f) ->
+            Bridge.inject (Js_of_ocaml.Js.number_of_float f)
+          | Some (Component_access.Cmd.Bool b) ->
+            Bridge.inject (Js_of_ocaml.Js.bool b)
+          | Some (Component_access.Cmd.Js v) -> v
         in
         Bridge.dispatch_event host ~name ~payload
       with _ -> ())

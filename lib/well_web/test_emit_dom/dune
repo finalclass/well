@@ -1,0 +1,8 @@
+; Browser test: Cmd.emit_dom converts typed dom_detail values to JS CustomEvent.detail.
+
+(executable
+ (name emit_dom_test)
+ (modes js)
+ (modules emit_dom_test)
+ (libraries well_web well.web.bridge)
+ (preprocess (pps js_of_ocaml-ppx)))

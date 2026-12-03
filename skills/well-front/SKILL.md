@@ -215,11 +215,18 @@ supports both attribute JSON and typed properties.
 
 ```ocaml
 module Cmd : sig
+  type dom_detail =
+    | String of string
+    | Int of int
+    | Float of float
+    | Bool of bool
+    | Js of Bridge.value
+
   type ('msg, 'emits) t
   val none     : ('msg, 'emits) t
   val msg      : 'msg -> ('msg, 'emits) t
   val emit     : 'emits -> ('msg, 'emits) t
-  val emit_dom : name:string -> ?detail:'a -> unit -> ('msg, 'emits) t
+  val emit_dom : name:string -> ?detail:dom_detail -> unit -> ('msg, 'emits) t
   val focus    : string -> ('msg, 'emits) t
   val batch    : ('msg, 'emits) t list -> ('msg, 'emits) t
   val perform  : (dispatch:('msg -> unit) -> unit) -> ('msg, 'emits) t

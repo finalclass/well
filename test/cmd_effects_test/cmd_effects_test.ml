@@ -80,6 +80,42 @@ let () =
           got_n := Obj.obj packed);
       expect !got_addr |> to_equal_string "loop-a";
       expect !got_n |> to_equal_int 9
+    );
+
+    it "emit_dom carries typed dom_detail values" (fun () ->
+      let acc = ref [] in
+      let cmd =
+        C.batch
+          [
+            C.emit_dom ~name:"empty" ();
+            C.emit_dom ~name:"query" ~detail:(C.String "Shared · S1") ();
+            C.emit_dom ~name:"loaded" ~detail:(C.Int 12) ();
+            C.emit_dom ~name:"ratio" ~detail:(C.Float 1.5) ();
+            C.emit_dom ~name:"submitting" ~detail:(C.Bool true) ();
+          ]
+      in
+      C.iter cmd
+        ~none:(fun () -> ())
+        ~msg:(fun _ -> ())
+        ~emit:(fun _ -> ())
+        ~emit_dom:(fun ~name ~detail ->
+          let tag =
+            match detail with
+            | None -> "none"
+            | Some (C.String s) -> "string:" ^ s
+            | Some (C.Int i) -> "int:" ^ string_of_int i
+            | Some (C.Float f) -> Printf.sprintf "float:%.1f" f
+            | Some (C.Bool b) -> "bool:" ^ string_of_bool b
+            | Some (C.Js _) -> "js"
+          in
+          acc := (name ^ "=" ^ tag) :: !acc)
+        ~focus:(fun _ -> ())
+        ~perform:(fun _ -> ())
+        ~send:(fun ~addr:_ _ -> ());
+      let got = String.concat ";" (List.rev !acc) in
+      expect got
+      |> to_equal_string
+           "empty=none;query=string:Shared · S1;loaded=int:12;ratio=float:1.5;submitting=bool:true"
     )
   );
 
