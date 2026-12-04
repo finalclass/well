@@ -61,3 +61,18 @@ Sprawdzić współbieżność okna jawnego i domyślnego, brak mutacji konfigura
 odrzucenie wartości niedodatnich bez zużycia kodu oraz wygaśnięcie domyślnego
 okna po 3600 sekundach. Używać własnych tożsamości i kontrolowanej historii
 prób; testy nie czekają w czasie rzeczywistym ani nie zmieniają danych aplikacji.
+
+## Reset kont użytkowników
+
+```ocaml
+val reset_users : keep_emails:string list -> unit -> int list
+```
+
+Usuwa atomowo (w jednej transakcji `BEGIN IMMEDIATE ... COMMIT` ze sprawdzaniem
+kodów zwrotnych SQLite) wszystkich użytkowników niepasujących do znormalizowanej
+listy `keep_emails` (dopasowanej po adresie głównym albo aliasie) wraz z ich
+sesjami, tokenami CSRF usuniętych sesji, grantami, ustawieniami, aliasami,
+tożsamościami i kodami OAuth, jednorazowymi kodami OTP oraz historią prób
+logowania. Zwraca posortowaną rosnąco listę identyfikatorów zachowanych kont.
+Pusta lista `keep_emails` usuwa wszystkie konta i powiązane rekordy oraz zwraca
+pustą listę.

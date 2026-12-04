@@ -1088,6 +1088,219 @@ let all_grants () =
   let _ = Sqlite3.finalize stmt in
   List.rev !results
 
+open struct
+  let reset_sqlite_error db action rc =
+    failwith
+      (Printf.sprintf "%s: %s (%s)" action (Sqlite3.Rc.to_string rc)
+         (Sqlite3.errmsg db))
+
+  let reset_check_rc db action expected rc =
+    if rc <> expected then reset_sqlite_error db action rc
+
+  let reset_exec_sql db sql =
+    reset_check_rc db sql Sqlite3.Rc.OK (Sqlite3.exec db sql)
+
+  let reset_with_stmt db sql f =
+    let stmt = Sqlite3.prepare db sql in
+    Fun.protect
+      ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+      (fun () -> f stmt)
+
+  let reset_bind_values db stmt values =
+    List.iteri
+      (fun i value ->
+        reset_check_rc db "Sqlite3.bind" Sqlite3.Rc.OK
+          (Sqlite3.bind stmt (i + 1) value))
+      values
+
+  let reset_exec_stmt db sql values =
+    reset_with_stmt db sql (fun stmt ->
+        reset_bind_values db stmt values;
+        reset_check_rc db "Sqlite3.step" Sqlite3.Rc.DONE (Sqlite3.step stmt))
+
+  let reset_with_transaction db f =
+    reset_exec_sql db "BEGIN IMMEDIATE";
+    try
+      let result = f () in
+      reset_exec_sql db "COMMIT";
+      result
+    with exn ->
+      ignore (Sqlite3.exec db "ROLLBACK");
+      raise exn
+
+  let reset_table_exists db name =
+    reset_with_stmt db
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE LIMIT 1"
+      (fun stmt ->
+        reset_bind_values db stmt [ Sqlite3.Data.TEXT name ];
+        match Sqlite3.step stmt with
+        | Sqlite3.Rc.ROW -> true
+        | Sqlite3.Rc.DONE -> false
+        | rc -> reset_sqlite_error db "table_exists" rc)
+
+  let reset_placeholders n =
+    String.concat "," (List.init n (fun _ -> "?"))
+
+  let reset_read_users db =
+    reset_with_stmt db "SELECT id, email FROM _well_users ORDER BY id"
+      (fun stmt ->
+        let rec loop acc =
+          match Sqlite3.step stmt with
+          | Sqlite3.Rc.ROW ->
+            let id = Sqlite3.column_int stmt 0 in
+            let email = Sqlite3.column_text stmt 1 in
+            loop ((id, email) :: acc)
+          | Sqlite3.Rc.DONE -> List.rev acc
+          | rc -> reset_sqlite_error db "read_users" rc
+        in
+        loop [])
+
+  let reset_alias_user_ids db emails =
+    if emails = [] then []
+    else
+      let sql =
+        Printf.sprintf
+          "SELECT DISTINCT user_id FROM _well_email_aliases WHERE lower(email) IN (%s)"
+          (reset_placeholders (List.length emails))
+      in
+      let params = List.map (fun email -> Sqlite3.Data.TEXT email) emails in
+      reset_with_stmt db sql (fun stmt ->
+          reset_bind_values db stmt params;
+          let rec loop acc =
+            match Sqlite3.step stmt with
+            | Sqlite3.Rc.ROW -> loop (Sqlite3.column_int stmt 0 :: acc)
+            | Sqlite3.Rc.DONE -> acc
+            | rc -> reset_sqlite_error db "read_alias_user_ids" rc
+          in
+          loop [])
+
+  let reset_collect_drop_sessions db drop_ids =
+    if drop_ids = [] || not (reset_table_exists db "_well_sessions") then []
+    else
+      let dropped = Hashtbl.create (List.length drop_ids) in
+      List.iter (fun id -> Hashtbl.replace dropped (string_of_int id) ()) drop_ids;
+      reset_with_stmt db
+        "SELECT session_id, value FROM _well_sessions WHERE key = 'user_id'"
+        (fun stmt ->
+          let rec loop acc =
+            match Sqlite3.step stmt with
+            | Sqlite3.Rc.ROW ->
+              let session_id = Sqlite3.column_text stmt 0 in
+              let value = Sqlite3.column_text stmt 1 in
+              if Hashtbl.mem dropped value then loop (session_id :: acc)
+              else loop acc
+            | Sqlite3.Rc.DONE -> List.sort_uniq String.compare acc
+            | rc -> reset_sqlite_error db "collect_drop_sessions" rc
+          in
+          loop [])
+
+  let reset_delete_sessions_from db ~table session_ids =
+    if session_ids <> [] && reset_table_exists db table then
+      let sql = Printf.sprintf "DELETE FROM %s WHERE session_id = ?" table in
+      reset_with_stmt db sql (fun stmt ->
+          List.iter
+            (fun session_id ->
+              reset_check_rc db "Sqlite3.reset" Sqlite3.Rc.OK
+                (Sqlite3.reset stmt);
+              reset_bind_values db stmt [ Sqlite3.Data.TEXT session_id ];
+              reset_check_rc db "Sqlite3.step" Sqlite3.Rc.DONE
+                (Sqlite3.step stmt))
+            session_ids)
+
+  let reset_delete_not_in_ids db ~table ~column keep_ids =
+    if reset_table_exists db table then
+      match keep_ids with
+      | [] -> reset_exec_sql db (Printf.sprintf "DELETE FROM %s" table)
+      | ids ->
+        let sql =
+          Printf.sprintf "DELETE FROM %s WHERE %s NOT IN (%s)" table column
+            (reset_placeholders (List.length ids))
+        in
+        let params =
+          List.map (fun id -> Sqlite3.Data.INT (Int64.of_int id)) ids
+        in
+        reset_exec_stmt db sql params
+
+  let reset_delete_otps db ~keep_ids ~keep_emails =
+    match (keep_ids, keep_emails) with
+    | [], [] -> reset_exec_sql db "DELETE FROM _well_otps"
+    | [], emails ->
+      let sql =
+        Printf.sprintf "DELETE FROM _well_otps WHERE lower(email) NOT IN (%s)"
+          (reset_placeholders (List.length emails))
+      in
+      let params = List.map (fun email -> Sqlite3.Data.TEXT email) emails in
+      reset_exec_stmt db sql params
+    | ids, emails ->
+      let sql =
+        Printf.sprintf
+          "DELETE FROM _well_otps WHERE (user_id IS NULL OR user_id NOT IN (%s)) AND lower(email) NOT IN (%s)"
+          (reset_placeholders (List.length ids))
+          (reset_placeholders (List.length emails))
+      in
+      let id_params =
+        List.map (fun id -> Sqlite3.Data.INT (Int64.of_int id)) ids
+      in
+      let email_params =
+        List.map (fun email -> Sqlite3.Data.TEXT email) emails
+      in
+      reset_exec_stmt db sql (id_params @ email_params)
+
+  let reset_delete_login_attempts db ~keep_emails =
+    match keep_emails with
+    | [] -> reset_exec_sql db "DELETE FROM _well_login_attempts"
+    | emails ->
+      let sql =
+        Printf.sprintf
+          "DELETE FROM _well_login_attempts WHERE lower(email) NOT IN (%s)"
+          (reset_placeholders (List.length emails))
+      in
+      let params = List.map (fun email -> Sqlite3.Data.TEXT email) emails in
+      reset_exec_stmt db sql params
+end
+
+let reset_users ~keep_emails () =
+  let normalized_keep =
+    keep_emails
+    |> List.map normalize_email
+    |> List.filter (fun email -> email <> "")
+    |> List.sort_uniq String.compare
+  in
+  Db.with_well_db @@ fun db ->
+  ensure_tables db;
+  reset_with_transaction db (fun () ->
+      let users = reset_read_users db in
+      let alias_ids = reset_alias_user_ids db normalized_keep in
+      let keep_ids_rev, drop_ids_rev, kept_primary_emails =
+        List.fold_left
+          (fun (keep_ids, drop_ids, kept_emails) (id, email) ->
+            let norm = normalize_email email in
+            if List.mem norm normalized_keep || List.mem id alias_ids then
+              (id :: keep_ids, drop_ids, norm :: kept_emails)
+            else (keep_ids, id :: drop_ids, kept_emails))
+          ([], [], normalized_keep) users
+      in
+      let keep_ids = List.rev keep_ids_rev in
+      let drop_ids = List.rev drop_ids_rev in
+      let keep_attempt_emails = List.sort_uniq String.compare kept_primary_emails in
+      let drop_session_ids = reset_collect_drop_sessions db drop_ids in
+      reset_delete_sessions_from db ~table:"_well_sessions" drop_session_ids;
+      reset_delete_sessions_from db ~table:"_well_csrf_tokens" drop_session_ids;
+      List.iter
+        (fun table ->
+          reset_delete_not_in_ids db ~table ~column:"user_id" keep_ids)
+        [
+          "_well_grants";
+          "_well_user_settings";
+          "_well_email_aliases";
+          "_well_oauth_codes";
+          "_well_oauth_identities";
+        ];
+      reset_delete_otps db ~keep_ids ~keep_emails:keep_attempt_emails;
+      reset_delete_login_attempts db ~keep_emails:keep_attempt_emails;
+      reset_delete_not_in_ids db ~table:"_well_users" ~column:"id" keep_ids;
+      keep_ids)
+
 (* ── Lifecycle ─────────────────────────────────────────────────── *)
 
 (** Reset internal state so tables are re-created on next use. *)

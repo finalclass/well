@@ -635,6 +635,173 @@ let () =
     check "reuse: same provider UID" (Result.is_ok reuse_result);
     check "reuse: same user id" ((Result.get_ok reuse_result).id = link_user.id);
 
+    let keep_email = "keep-reset@example.com" in
+    let keep_alias = "keep-reset-alias@example.com" in
+    let drop_email = "drop-reset@example.com" in
+    let drop_alias = "drop-reset-alias@example.com" in
+    let orphan_email = "orphan-reset@example.com" in
+    let keep_user =
+      Result.get_ok
+        (Well.Auth.register ~email:keep_email ~password:"KeepPass123!" ())
+    in
+    let drop_user =
+      Result.get_ok
+        (Well.Auth.register ~email:drop_email ~password:"DropPass123!" ())
+    in
+    Well.Auth.grant ~user_id:keep_user.id "super_admin";
+    Well.Auth.grant ~user_id:drop_user.id "editor";
+    Well.Auth.set_settings ~user_id:keep_user.id
+      ~settings:(`Assoc [ ("theme", `String "dark") ]) ();
+    Well.Auth.set_settings ~user_id:drop_user.id
+      ~settings:(`Assoc [ ("theme", `String "light") ]) ();
+    ignore
+      (Result.get_ok
+         (Well.Auth.replace_email_aliases ~user_id:keep_user.id
+            ~emails:[ keep_alias ] ()));
+    ignore
+      (Result.get_ok
+         (Well.Auth.replace_email_aliases ~user_id:drop_user.id
+            ~emails:[ drop_alias ] ()));
+    Well.OAuth.create_identity ~user_id:keep_user.id ~provider:"google"
+      ~provider_uid:"reset_keep_uid" ~email:keep_email ();
+    Well.OAuth.create_identity ~user_id:drop_user.id ~provider:"google"
+      ~provider_uid:"reset_drop_uid" ~email:drop_email ();
+    let keep_sid = Well.Session.create () in
+    let drop_sid = Well.Session.create () in
+    let anon_sid = Well.Session.create () in
+    Well.Session.set ~session_id:keep_sid ~key:"user_id"
+      ~value:(string_of_int keep_user.id);
+    Well.Session.set ~session_id:keep_sid ~key:"email" ~value:keep_email;
+    Well.Session.set ~session_id:drop_sid ~key:"user_id"
+      ~value:(string_of_int drop_user.id);
+    Well.Session.set ~session_id:drop_sid ~key:"email" ~value:drop_email;
+    Well.Session.set ~session_id:anon_sid ~key:"theme" ~value:"guest";
+    ignore (Well.csrf dummy_handler (mk_req ~session_id:keep_sid ()));
+    ignore (Well.csrf dummy_handler (mk_req ~session_id:drop_sid ()));
+    let keep_otp = Result.get_ok (Well.Auth.initiate_otp ~email:keep_alias ()) in
+    ignore (Result.get_ok (Well.Auth.initiate_otp ~email:drop_email ()));
+    ignore (Result.get_ok (Well.Auth.initiate_otp ~email:orphan_email ()));
+    ignore (Well.Auth.login ~email:keep_email ~password:"wrong-keep" ());
+    ignore (Well.Auth.login ~email:drop_email ~password:"wrong-drop" ());
+    ignore (Well.Auth.login ~email:orphan_email ~password:"wrong-orphan" ());
+    Well.Auth.with_db (fun db ->
+        ignore
+          (Sqlite3.exec db
+             {|CREATE TABLE IF NOT EXISTS _well_oauth_codes (
+                 code TEXT PRIMARY KEY,
+                 client_id TEXT NOT NULL,
+                 redirect_uri TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 user_id INTEGER NOT NULL,
+                 created_at REAL NOT NULL
+               )|});
+        let insert_code code sid uid =
+          let stmt =
+            Sqlite3.prepare db
+              "INSERT INTO _well_oauth_codes (code, client_id, redirect_uri, session_id, user_id, created_at) VALUES (?, 'c', 'http://localhost', ?, ?, 1.0)"
+          in
+          Fun.protect
+            ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+            (fun () ->
+              ignore (Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT code));
+              ignore (Sqlite3.bind stmt 2 (Sqlite3.Data.TEXT sid));
+              ignore (Sqlite3.bind stmt 3 (Sqlite3.Data.INT (Int64.of_int uid)));
+              if Sqlite3.step stmt <> Sqlite3.Rc.DONE then
+                failwith "Cannot seed oauth code")
+        in
+        insert_code "keep-code" keep_sid keep_user.id;
+        insert_code "drop-code" drop_sid drop_user.id);
+    let kept_ids =
+      Well.Auth.reset_users ~keep_emails:[ "  KEEP-RESET@EXAMPLE.COM  "; "" ] ()
+    in
+    check "reset_users returns kept ids" (kept_ids = [ keep_user.id ]);
+    check "reset_users keeps target user"
+      (Well.Auth.get_user keep_user.id = Some keep_user);
+    check "reset_users drops other user"
+      (Well.Auth.get_user drop_user.id = None);
+    check "reset_users leaves only kept users"
+      (List.map (fun (u : Well.Auth.user) -> u.id)
+         (Well.Auth.list_users ~include_archived:true ())
+       = [ keep_user.id ]);
+    check "reset_users keeps target grants"
+      (Well.Auth.user_grants ~user_id:keep_user.id = [ "super_admin" ]);
+    check "reset_users removes dropped grants"
+      (Well.Auth.user_grants ~user_id:drop_user.id = []);
+    check "reset_users keeps target settings"
+      (Option.is_some (Well.Auth.get_settings ~user_id:keep_user.id ()));
+    check "reset_users removes dropped settings"
+      (Well.Auth.get_settings ~user_id:drop_user.id () = None);
+    check "reset_users keeps target aliases"
+      (Well.Auth.email_aliases ~user_id:keep_user.id () = [ keep_alias ]);
+    check "reset_users removes dropped aliases"
+      (Well.Auth.find_user_by_email drop_alias = None);
+    check "reset_users keeps target session"
+      (Well.Session.get ~session_id:keep_sid ~key:"user_id"
+       = Some (string_of_int keep_user.id));
+    check "reset_users removes dropped session"
+      (Well.Session.get_all ~session_id:drop_sid = []);
+    check "reset_users keeps anonymous session"
+      (Well.Session.get ~session_id:anon_sid ~key:"theme" = Some "guest");
+    check "reset_users keeps target OAuth identity"
+      (Well.OAuth.find_identity ~provider:"google" ~provider_uid:"reset_keep_uid"
+       = Some keep_user.id);
+    check "reset_users removes dropped OAuth identity"
+      (Well.OAuth.find_identity ~provider:"google" ~provider_uid:"reset_drop_uid"
+       = None);
+    check "reset_users keeps target login attempts"
+      (Well.Auth.login_attempts ~email:keep_email () = 1);
+    check "reset_users removes dropped login attempts"
+      (Well.Auth.login_attempts ~email:drop_email () = 0);
+    check "reset_users removes orphan login attempts"
+      (Well.Auth.login_attempts ~email:orphan_email () = 0);
+    check "reset_users keeps target alias OTP"
+      (Result.is_ok
+         (Well.Auth.verify_otp ~email:keep_alias ~code:keep_otp ()));
+    let count_rows sql values =
+      Well.Auth.with_db (fun db ->
+          let stmt = Sqlite3.prepare db sql in
+          Fun.protect
+            ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+            (fun () ->
+              List.iteri
+                (fun i value -> ignore (Sqlite3.bind stmt (i + 1) value))
+                values;
+              if Sqlite3.step stmt = Sqlite3.Rc.ROW then
+                Sqlite3.column_int stmt 0
+              else -1))
+    in
+    check "reset_users keeps target csrf token"
+      (count_rows "SELECT COUNT(*) FROM _well_csrf_tokens WHERE session_id = ?"
+         [ Sqlite3.Data.TEXT keep_sid ]
+       = 1);
+    check "reset_users removes dropped csrf token"
+      (count_rows "SELECT COUNT(*) FROM _well_csrf_tokens WHERE session_id = ?"
+         [ Sqlite3.Data.TEXT drop_sid ]
+       = 0);
+    check "reset_users keeps target oauth code"
+      (count_rows "SELECT COUNT(*) FROM _well_oauth_codes WHERE code = ?"
+         [ Sqlite3.Data.TEXT "keep-code" ]
+       = 1);
+    check "reset_users removes dropped oauth code"
+      (count_rows "SELECT COUNT(*) FROM _well_oauth_codes WHERE code = ?"
+         [ Sqlite3.Data.TEXT "drop-code" ]
+       = 0);
+    check "reset_users removes dropped and orphan otps"
+      (count_rows "SELECT COUNT(*) FROM _well_otps WHERE email IN (?, ?)"
+         [ Sqlite3.Data.TEXT drop_email; Sqlite3.Data.TEXT orphan_email ]
+       = 0);
+    let kept_by_alias =
+      Well.Auth.reset_users ~keep_emails:[ keep_alias ] ()
+    in
+    check "reset_users keeps user matched by alias"
+      (kept_by_alias = [ keep_user.id ]
+       && Well.Auth.get_user keep_user.id = Some keep_user);
+    let kept_none = Well.Auth.reset_users ~keep_emails:[] () in
+    check "reset_users with empty keep_emails removes all users and sessions"
+      (kept_none = []
+       && Well.Auth.list_users ~include_archived:true () = []
+       && Well.Session.get_all ~session_id:keep_sid = []);
+
     Printf.printf "Auth tests: %d passed, %d failed\n%!" !pass !fail;
     Well.Db.close_well_db ();
     (* Clean up test database *)
