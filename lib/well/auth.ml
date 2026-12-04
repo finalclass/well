@@ -687,14 +687,21 @@ let find_users ?current ?ids ?email ?(include_archived = false) () =
   in
   let sql = base ^ where_clause ^ " ORDER BY id" in
   let stmt = Sqlite3.prepare db sql in
-  let idx = ref 1 in
-  List.iter (fun f -> idx := f stmt !idx) (List.rev !bind_fns);
-  let results = ref [] in
-  while Sqlite3.step stmt = Sqlite3.Rc.ROW do
-    results := _read_user stmt :: !results
-  done;
-  let _ = Sqlite3.finalize stmt in
-  List.rev !results
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+      let idx = ref 1 in
+      List.iter (fun f -> idx := f stmt !idx) (List.rev !bind_fns);
+      let rec loop acc =
+        match Sqlite3.step stmt with
+        | Sqlite3.Rc.ROW -> loop (_read_user stmt :: acc)
+        | Sqlite3.Rc.DONE -> List.rev acc
+        | rc ->
+          failwith
+            (Printf.sprintf "find_users: %s (%s)" (Sqlite3.Rc.to_string rc)
+               (Sqlite3.errmsg db))
+      in
+      loop [])
 
 (* ── OTP (One-Time Password) ─────────────────────────────────── *)
 
