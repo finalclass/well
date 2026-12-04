@@ -70,7 +70,7 @@ val reset_users : keep_emails:string list -> unit -> int list
 
 Usuwa atomowo (w jednej transakcji `BEGIN IMMEDIATE ... COMMIT` ze sprawdzaniem
 kodów zwrotnych SQLite) wszystkich użytkowników niepasujących do znormalizowanej
-listy `keep_emails` (dopasowanej po adresie głównym albo aliasie) wraz z ich
+listy `keep_emails` (dopasowanej wyłącznie po adresie głównym) wraz z ich
 sesjami, tokenami CSRF usuniętych sesji, grantami, ustawieniami, aliasami,
 tożsamościami i kodami OAuth, jednorazowymi kodami OTP oraz historią prób
 logowania. Zwraca posortowaną rosnąco listę identyfikatorów zachowanych kont.

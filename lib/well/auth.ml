@@ -1155,25 +1155,6 @@ open struct
         in
         loop [])
 
-  let reset_alias_user_ids db emails =
-    if emails = [] then []
-    else
-      let sql =
-        Printf.sprintf
-          "SELECT DISTINCT user_id FROM _well_email_aliases WHERE lower(email) IN (%s)"
-          (reset_placeholders (List.length emails))
-      in
-      let params = List.map (fun email -> Sqlite3.Data.TEXT email) emails in
-      reset_with_stmt db sql (fun stmt ->
-          reset_bind_values db stmt params;
-          let rec loop acc =
-            match Sqlite3.step stmt with
-            | Sqlite3.Rc.ROW -> loop (Sqlite3.column_int stmt 0 :: acc)
-            | Sqlite3.Rc.DONE -> acc
-            | rc -> reset_sqlite_error db "read_alias_user_ids" rc
-          in
-          loop [])
-
   let reset_collect_drop_sessions db drop_ids =
     if drop_ids = [] || not (reset_table_exists db "_well_sessions") then []
     else
@@ -1270,19 +1251,16 @@ let reset_users ~keep_emails () =
   ensure_tables db;
   reset_with_transaction db (fun () ->
       let users = reset_read_users db in
-      let alias_ids = reset_alias_user_ids db normalized_keep in
-      let keep_ids_rev, drop_ids_rev, kept_primary_emails =
+      let keep_ids_rev, drop_ids_rev =
         List.fold_left
-          (fun (keep_ids, drop_ids, kept_emails) (id, email) ->
-            let norm = normalize_email email in
-            if List.mem norm normalized_keep || List.mem id alias_ids then
-              (id :: keep_ids, drop_ids, norm :: kept_emails)
-            else (keep_ids, id :: drop_ids, kept_emails))
-          ([], [], normalized_keep) users
+          (fun (keep_ids, drop_ids) (id, email) ->
+            if List.mem (normalize_email email) normalized_keep then
+              (id :: keep_ids, drop_ids)
+            else (keep_ids, id :: drop_ids))
+          ([], []) users
       in
       let keep_ids = List.rev keep_ids_rev in
       let drop_ids = List.rev drop_ids_rev in
-      let keep_attempt_emails = List.sort_uniq String.compare kept_primary_emails in
       let drop_session_ids = reset_collect_drop_sessions db drop_ids in
       reset_delete_sessions_from db ~table:"_well_sessions" drop_session_ids;
       reset_delete_sessions_from db ~table:"_well_csrf_tokens" drop_session_ids;
@@ -1296,8 +1274,8 @@ let reset_users ~keep_emails () =
           "_well_oauth_codes";
           "_well_oauth_identities";
         ];
-      reset_delete_otps db ~keep_ids ~keep_emails:keep_attempt_emails;
-      reset_delete_login_attempts db ~keep_emails:keep_attempt_emails;
+      reset_delete_otps db ~keep_ids ~keep_emails:normalized_keep;
+      reset_delete_login_attempts db ~keep_emails:normalized_keep;
       reset_delete_not_in_ids db ~table:"_well_users" ~column:"id" keep_ids;
       keep_ids)
 

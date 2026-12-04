@@ -793,14 +793,23 @@ let () =
     let kept_by_alias =
       Well.Auth.reset_users ~keep_emails:[ keep_alias ] ()
     in
-    check "reset_users keeps user matched by alias"
-      (kept_by_alias = [ keep_user.id ]
-       && Well.Auth.get_user keep_user.id = Some keep_user);
+    check "reset_users does not keep user matched only by alias"
+      (kept_by_alias = []
+       && Well.Auth.get_user keep_user.id = None
+       && Well.Session.get_all ~session_id:keep_sid = []);
+    let final_user =
+      Result.get_ok
+        (Well.Auth.register ~email:"empty-reset@example.com"
+           ~password:"EmptyPass123!" ())
+    in
+    let final_sid = Well.Session.create () in
+    Well.Session.set ~session_id:final_sid ~key:"user_id"
+      ~value:(string_of_int final_user.id);
     let kept_none = Well.Auth.reset_users ~keep_emails:[] () in
     check "reset_users with empty keep_emails removes all users and sessions"
       (kept_none = []
        && Well.Auth.list_users ~include_archived:true () = []
-       && Well.Session.get_all ~session_id:keep_sid = []);
+       && Well.Session.get_all ~session_id:final_sid = []);
 
     Printf.printf "Auth tests: %d passed, %d failed\n%!" !pass !fail;
     Well.Db.close_well_db ();
