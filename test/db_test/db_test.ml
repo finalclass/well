@@ -453,6 +453,59 @@ let () =
                   done);
                 expect (Atomic.get overlapped) |> to_be_true))
       );
+      it "encodes NUL bytes in Text parameters without SQL syntax errors" (fun () ->
+        Well.Db.with_test_db (fun db ->
+          ignore
+            (Well.Db.exec db
+               "INSERT INTO test_users (id, name, email, active) VALUES (?, ?, ?, ?)"
+               [ Well.Db.Int 1
+               ; Well.Db.Text "approved"
+               ; Well.Db.Text "a@example.test"
+               ; Well.Db.Int 1 ]);
+          ignore
+            (Well.Db.exec db
+               "INSERT INTO test_users (id, name, email, active) VALUES (?, ?, ?, ?)"
+               [ Well.Db.Int 2
+               ; Well.Db.Text "bad"
+               ; Well.Db.Text "b@example.test"
+               ; Well.Db.Int 1 ]);
+          let matched =
+            Well.Db.query db
+              "SELECT name FROM test_users WHERE name IN (?, ?) ORDER BY id"
+              [Well.Db.Text "approved"; Well.Db.Text "bad\000suffix"]
+              (fun row -> row.text 0)
+          in
+          expect (matched = ["approved"]) |> to_be_true;
+          let len =
+            Well.Db.query_one db
+              "SELECT length(CAST(? AS BLOB))"
+              [Well.Db.Text "a'\000b\000"]
+              (fun row -> row.int 0)
+          in
+          expect (len = Some 5) |> to_be_true;
+          let exact =
+            Well.Db.query_one db
+              "SELECT ? = ('a''' || char(0) || 'b' || char(0))"
+              [Well.Db.Text "a'\000b\000"]
+              (fun row -> row.int 0)
+          in
+          expect (exact = Some 1) |> to_be_true;
+          let eq_prefix =
+            Well.Db.query_one db
+              "SELECT ? = 'bad'"
+              [Well.Db.Text "bad\000suffix"]
+              (fun row -> row.int 0)
+          in
+          expect (eq_prefix = Some 0) |> to_be_true;
+          let only_nul_len =
+            Well.Db.query_one db
+              "SELECT length(CAST(? AS BLOB))"
+              [Well.Db.Text "\000"]
+              (fun row -> row.int 0)
+          in
+          expect (only_nul_len = Some 1) |> to_be_true
+        )
+      );
     );
   );
 

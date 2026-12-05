@@ -8,8 +8,25 @@
 let quote_id name =
   "\"" ^ String.concat "\"\"" (String.split_on_char '"' name) ^ "\""
 
+let _quote_sql_literal s =
+  let b = Buffer.create (String.length s + 2) in
+  Buffer.add_char b '\'';
+  String.iter
+    (function
+      | '\'' -> Buffer.add_string b "''"
+      | c -> Buffer.add_char b c)
+    s;
+  Buffer.add_char b '\'';
+  Buffer.contents b
+
 let quote_string value =
-  "'" ^ String.concat "''" (String.split_on_char '\'' value) ^ "'"
+  if String.contains value '\000' then
+    let parts =
+      String.split_on_char '\000' value |> List.map _quote_sql_literal
+    in
+    "(" ^ String.concat " || char(0) || " parts ^ ")"
+  else
+    _quote_sql_literal value
 
 open struct
   let same_column_name a b =
@@ -711,16 +728,7 @@ let _bind_params stmt params =
     ignore (Sqlite3.bind stmt (i + 1) d)
   ) params
 
-let _quote_sql_string s =
-  let b = Buffer.create (String.length s + 2) in
-  Buffer.add_char b '\'';
-  String.iter
-    (function
-      | '\'' -> Buffer.add_string b "''"
-      | c -> Buffer.add_char b c)
-    s;
-  Buffer.add_char b '\'';
-  Buffer.contents b
+let _quote_sql_string = quote_string
 
 let _hex_digit n =
   Char.unsafe_chr (if n < 10 then Char.code '0' + n else Char.code 'A' + n - 10)
