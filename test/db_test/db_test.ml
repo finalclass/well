@@ -503,7 +503,22 @@ let () =
               [Well.Db.Text "\000"]
               (fun row -> row.int 0)
           in
-          expect (only_nul_len = Some 1) |> to_be_true
+          expect (only_nul_len = Some 1) |> to_be_true;
+          let many_nuls = "bad" ^ String.make 2000 '\000' ^ "suffix" in
+          let matched_many =
+            Well.Db.query db
+              "SELECT name FROM test_users WHERE name IN (?, ?) ORDER BY id"
+              [Well.Db.Text "approved"; Well.Db.Text many_nuls]
+              (fun row -> row.text 0)
+          in
+          expect (matched_many = ["approved"]) |> to_be_true;
+          let many_len =
+            Well.Db.query_one db
+              "SELECT length(CAST(? AS BLOB))"
+              [Well.Db.Text many_nuls]
+              (fun row -> row.int 0)
+          in
+          expect (many_len = Some (String.length many_nuls)) |> to_be_true
         )
       );
     );

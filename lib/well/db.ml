@@ -8,6 +8,21 @@
 let quote_id name =
   "\"" ^ String.concat "\"\"" (String.split_on_char '"' name) ^ "\""
 
+let _hex_digit n =
+  Char.unsafe_chr (if n < 10 then Char.code '0' + n else Char.code 'A' + n - 10)
+
+let _quote_sql_blob s =
+  let b = Buffer.create ((String.length s * 2) + 3) in
+  Buffer.add_string b "X'";
+  String.iter
+    (fun c ->
+      let n = Char.code c in
+      Buffer.add_char b (_hex_digit (n lsr 4));
+      Buffer.add_char b (_hex_digit (n land 0x0f)))
+    s;
+  Buffer.add_char b '\'';
+  Buffer.contents b
+
 let _quote_sql_literal s =
   let b = Buffer.create (String.length s + 2) in
   Buffer.add_char b '\'';
@@ -21,10 +36,7 @@ let _quote_sql_literal s =
 
 let quote_string value =
   if String.contains value '\000' then
-    let parts =
-      String.split_on_char '\000' value |> List.map _quote_sql_literal
-    in
-    "(" ^ String.concat " || char(0) || " parts ^ ")"
+    "CAST(" ^ _quote_sql_blob value ^ " AS TEXT)"
   else
     _quote_sql_literal value
 
@@ -729,21 +741,6 @@ let _bind_params stmt params =
   ) params
 
 let _quote_sql_string = quote_string
-
-let _hex_digit n =
-  Char.unsafe_chr (if n < 10 then Char.code '0' + n else Char.code 'A' + n - 10)
-
-let _quote_sql_blob s =
-  let b = Buffer.create ((String.length s * 2) + 3) in
-  Buffer.add_string b "X'";
-  String.iter
-    (fun c ->
-      let n = Char.code c in
-      Buffer.add_char b (_hex_digit (n lsr 4));
-      Buffer.add_char b (_hex_digit (n land 0x0f)))
-    s;
-  Buffer.add_char b '\'';
-  Buffer.contents b
 
 let _param_sql = function
   | Null -> "NULL"
