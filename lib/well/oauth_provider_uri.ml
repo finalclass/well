@@ -100,6 +100,46 @@ open struct
     && (not (String.contains host ' '))
     && (not (String.starts_with ~prefix:"." host))
     && not (String.ends_with ~suffix:"." host)
+
+  let is_numeric_label s =
+    let len = String.length s in
+    if len = 0
+    then false
+    else if len > 2 && s.[0] = '0' && (s.[1] = 'x' || s.[1] = 'X')
+    then
+      let rec all_hex i =
+        if i = len
+        then true
+        else
+          match s.[i] with
+          | '0' .. '9'
+           |'a' .. 'f'
+           |'A' .. 'F' ->
+              all_hex (i + 1)
+          | _ -> false
+      in
+      all_hex 2
+    else String.for_all (fun c -> c >= '0' && c <= '9') s
+
+  let is_ip_literal host =
+    host = ""
+    || host.[0] = '['
+    || String.contains host ':'
+    || ( try
+           ignore (Unix.inet_addr_of_string host) ;
+           true
+         with
+      | Failure _ -> false )
+    ||
+    let labels = String.split_on_char '.' host in
+    List.for_all is_numeric_label labels
+
+  let is_dns_hostname host =
+    (not (is_ip_literal host))
+    &&
+    match Domain_name.of_string host with
+    | Error _ -> false
+    | Ok dn -> Result.is_ok (Domain_name.host dn)
 end
 
 let strip_trailing_slash s =
@@ -233,14 +273,15 @@ let parse_cimd_url ?allowed_test_origin raw =
       let path_ok =
         u.path <> "" && u.path <> "/" && not (has_dot_segment u.path)
       in
-      let scheme_ok =
-        u.scheme = "https"
-        ||
+      let is_allowed_test =
         match Option.bind allowed_test_origin normalize_test_cimd_origin with
         | Some allowed -> format_origin u = allowed
         | None -> false
       in
-      if path_ok && scheme_ok && Option.is_none u.query then Some u else None
+      let origin_ok =
+        is_allowed_test || (u.scheme = "https" && is_dns_hostname u.host)
+      in
+      if path_ok && origin_ok && Option.is_none u.query then Some u else None
 
 let append_query_params uri params =
   let encoded =

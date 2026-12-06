@@ -264,6 +264,68 @@ let test_dcr_and_rate_limit () =
           {|{"client_name":"JSON App","redirect_uris":["https://json.example.com/cb"]}|}
       in
       check "parse_register_client_json valid" (Result.is_ok parsed_ok) ;
+      let oversized_invalid = String.make ((32 * 1024) + 1) '{' in
+      ( match OAuth.parse_register_client_json oversized_invalid with
+      | Error err ->
+          check
+            "parse_register_client_json caps raw size before JSON parsing"
+            ( err.code = "invalid_client_metadata"
+            && err.description = "Registration payload too large" )
+      | Ok _ -> check "oversized raw JSON should be rejected" false ) ;
+      let valid_dcr_json =
+        {|{"client_name":"JSON Rate App","redirect_uris":["https://json-rate.example.com/cb"]}|}
+      in
+      ( match
+          OAuth.register_client_json ~client_ip:"203.0.113.50" provider "{bad"
+        with
+      | OAuth.Invalid err ->
+          check
+            "register_client_json invalid JSON rejected"
+            (err.code = "invalid_client_metadata")
+      | _ -> check "register_client_json invalid JSON should fail" false ) ;
+      ( match
+          OAuth.register_client_json
+            ~client_ip:"203.0.113.50"
+            provider
+            oversized_invalid
+        with
+      | OAuth.Invalid err ->
+          check
+            "register_client_json oversized JSON rejected before parse"
+            ( err.code = "invalid_client_metadata"
+            && err.description = "Registration payload too large" )
+      | _ -> check "register_client_json oversized JSON should fail" false ) ;
+      ( match
+          OAuth.register_client_json
+            ~client_ip:"203.0.113.50"
+            provider
+            valid_dcr_json
+        with
+      | OAuth.Registered _ ->
+          check "register_client_json 3rd call succeeds" true
+      | _ -> check "register_client_json 3rd call should succeed" false ) ;
+      ( match
+          OAuth.register_client_json
+            ~client_ip:"203.0.113.50"
+            provider
+            valid_dcr_json
+        with
+      | OAuth.Rate_limited err ->
+          check
+            "invalid and oversized JSON count toward DCR rate limit"
+            (err.code = "invalid_request")
+      | _ -> check "4th call after invalid JSON should be rate limited" false ) ;
+      ( match
+          OAuth.register_client_json
+            ~client_ip:"203.0.113.50"
+            provider
+            oversized_invalid
+        with
+      | OAuth.Rate_limited err ->
+          check
+            "rate limit runs before size and JSON parsing"
+            (err.code = "invalid_request")
+      | _ -> check "5th call should be rate limited before parsing" false ) ;
       let client_json = OAuth.registered_client_to_yojson conf in
       check
         "registered_client_to_yojson includes client_secret"
@@ -324,6 +386,47 @@ let test_cimd_validation_and_fetch () =
   check
     "reject CIMD userinfo"
     (not (OAuth.valid_cimd_url "https://user@client.example.com/client.json")) ;
+  check
+    "reject IPv4 loopback literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://127.0.0.1/client.json")) ;
+  check
+    "reject public IPv4 literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://93.184.216.34/client.json")) ;
+  check
+    "reject integer IPv4 literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://2130706433/client.json")) ;
+  check
+    "reject hex IPv4 literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://0x7f000001/client.json")) ;
+  check
+    "reject IPv6 loopback literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://[::1]/client.json")) ;
+  check
+    "reject public IPv6 literal CIMD url"
+    (not (OAuth.valid_cimd_url "https://[2606:4700:4700::1111]/client.json")) ;
+  check
+    "accept matching allowed_test_origin CIMD url"
+    (OAuth.valid_cimd_url
+       ~allowed_test_origin:"http://127.0.0.1:4321"
+       "http://127.0.0.1:4321/client.json" ) ;
+  check
+    "reject non-matching port with allowed_test_origin"
+    (not
+       (OAuth.valid_cimd_url
+          ~allowed_test_origin:"http://127.0.0.1:4321"
+          "http://127.0.0.1:9999/client.json" ) ) ;
+  check
+    "reject https IP literal even when allowed_test_origin is set"
+    (not
+       (OAuth.valid_cimd_url
+          ~allowed_test_origin:"http://127.0.0.1:4321"
+          "https://127.0.0.1:4321/client.json" ) ) ;
+  check
+    "reject unrelated IPv4 literal even when allowed_test_origin is set"
+    (not
+       (OAuth.valid_cimd_url
+          ~allowed_test_origin:"http://127.0.0.1:4321"
+          "https://93.184.216.34/client.json" ) ) ;
   check
     "is_cimd_client_id detects https"
     (OAuth.is_cimd_client_id "https://client.example.com/meta.json") ;
@@ -452,6 +555,40 @@ let test_cimd_validation_and_fetch () =
                              %s"
                             (String.length body)
                             body
+                      | `Oversized_headers ->
+                          let buf = Buffer.create 24576 in
+                          Buffer.add_string buf "HTTP/1.1 200 OK\r\n" ;
+                          Buffer.add_string
+                            buf
+                            "Content-Type: application/json\r\n" ;
+                          let pad = String.make 100 'x' in
+                          for i = 0 to 199 do
+                            Buffer.add_string
+                              buf
+                              (Printf.sprintf "X-Pad-%03d: %s\r\n" i pad)
+                          done ;
+                          let body =
+                            Yojson.Safe.to_string
+                              (`Assoc
+                                 [ ("client_id", `String cid)
+                                 ; ( "redirect_uris"
+                                   , `List [`String "http://127.0.0.1/cb"] ) ]
+                              )
+                          in
+                          Buffer.add_string
+                            buf
+                            (Printf.sprintf
+                               "Content-Length: %d\r\n\
+                                Connection: close\r\n\
+                                \r\n\
+                                %s"
+                               (String.length body)
+                               body ) ;
+                          Buffer.contents buf
+                      | `Huge_single_header ->
+                          "HTTP/1.1 200 OK\r\nX-Huge: "
+                          ^ String.make 24576 'h'
+                          ^ "\r\nContent-Type: application/json\r\n\r\n{}"
                     in
                     Eio.Flow.copy_string response flow ) ;
                 serve ()
@@ -608,6 +745,46 @@ let test_cimd_validation_and_fetch () =
                     "CIMD oversized body rejected"
                     (err.code = "invalid_client")
               | _ -> check "CIMD oversized body should fail" false ) ;
+              mode := `Oversized_headers ;
+              ( match
+                  OAuth.prepare_authorization
+                    provider
+                    { user_id= 1
+                    ; session_id= "s-hdrs"
+                    ; client_id= origin ^ "/big-headers.json"
+                    ; redirect_uri= "http://127.0.0.1/cb"
+                    ; response_type= "code"
+                    ; scope= "mcp:read"
+                    ; state= "s6a"
+                    ; code_challenge= challenge
+                    ; code_challenge_method= "S256"
+                    ; resource= "https://app.example.com/mcp" }
+                with
+              | OAuth.Invalid_request err ->
+                  check
+                    "CIMD oversized cumulative headers rejected"
+                    (err.code = "invalid_client")
+              | _ -> check "CIMD oversized headers should fail" false ) ;
+              mode := `Huge_single_header ;
+              ( match
+                  OAuth.prepare_authorization
+                    provider
+                    { user_id= 1
+                    ; session_id= "s-hdr-single"
+                    ; client_id= origin ^ "/huge-header.json"
+                    ; redirect_uri= "http://127.0.0.1/cb"
+                    ; response_type= "code"
+                    ; scope= "mcp:read"
+                    ; state= "s6b"
+                    ; code_challenge= challenge
+                    ; code_challenge_method= "S256"
+                    ; resource= "https://app.example.com/mcp" }
+                with
+              | OAuth.Invalid_request err ->
+                  check
+                    "CIMD oversized single header line rejected"
+                    (err.code = "invalid_client")
+              | _ -> check "CIMD huge single header should fail" false ) ;
               mode := `No_store ;
               let before = !fetch_count in
               let ns_id = origin ^ "/nostore.json" in
@@ -1224,17 +1401,86 @@ let test_metadata_and_www_authenticate () =
         OAuth.www_authenticate_header ~has_auth_header:false provider
       in
       check
-        "WWW-Authenticate without auth header"
+        "WWW-Authenticate without auth header uses RFC 9728 path"
         ( hdr_no_auth
-        = {|Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource", scope="mcp:read"|}
+        = {|Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp:read"|}
         ) ;
       let hdr_with_auth =
         OAuth.www_authenticate_header ~has_auth_header:true provider
       in
       check
-        "WWW-Authenticate with auth header"
+        "WWW-Authenticate with auth header uses RFC 9728 path"
         ( hdr_with_auth
-        = {|Bearer error="invalid_token", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource", scope="mcp:read"|}
+        = {|Bearer error="invalid_token", resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp:read"|}
+        ) ;
+      ( match
+          OAuth.protected_resource_metadata
+            ~origin:"https://spoofed.example.com"
+            provider
+        with
+      | `Assoc pairs -> (
+        match List.assoc_opt "resource" pairs with
+        | Some (`String res) ->
+            check
+              "PRM ignores mismatched origin when public_base_url is configured"
+              (res = "https://app.example.com/mcp") ;
+            check
+              "PRM resource always passes matches_resource"
+              (OAuth.matches_resource provider res)
+        | _ -> check "PRM resource string present" false )
+      | _ -> check "PRM with spoofed origin is JSON object" false ) ;
+      ( match
+          OAuth.authorization_server_metadata
+            ~origin:"https://spoofed.example.com"
+            provider
+        with
+      | `Assoc pairs ->
+          check
+            "ASM ignores mismatched origin when public_base_url is configured"
+            ( List.assoc_opt "issuer" pairs
+            = Some (`String "https://app.example.com") )
+      | _ -> check "ASM with spoofed origin is JSON object" false ) ;
+      check
+        "WWW-Authenticate ignores mismatched origin when public_base_url is set"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://spoofed.example.com"
+            ~has_auth_header:false
+            provider
+        = {|Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp:read"|}
+        ) ;
+      let _, with_db_root = make_mem_db () in
+      let root_cfg =
+        OAuth.make_config
+          ~public_base_url:(fun () -> "https://root.example.com")
+          ~resource_path:"/"
+          ~is_user_active:(fun ~user_id:_ -> true)
+          ~with_db:with_db_root
+          ()
+      in
+      check
+        "root resource_path uses base protected_resource_metadata_path"
+        ( root_cfg.protected_resource_metadata_path
+        = "/.well-known/oauth-protected-resource" ) ;
+      let empty_cfg =
+        OAuth.make_config
+          ~public_base_url:(fun () -> "")
+          ~resource_path:""
+          ~is_user_active:(fun ~user_id:_ -> true)
+          ~with_db:with_db_root
+          ()
+      in
+      let empty_provider = OAuth.create empty_cfg in
+      check
+        "empty resource_path uses base protected_resource_metadata_path"
+        ( empty_cfg.protected_resource_metadata_path
+        = "/.well-known/oauth-protected-resource" ) ;
+      check
+        "blank public_base_url falls back to explicit origin"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://fallback.example.com"
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="https://fallback.example.com/.well-known/oauth-protected-resource", scope="read"|}
         ) )
 
 let test_scope_ids_migration_and_transactional_reset () =
@@ -1325,14 +1571,704 @@ let test_scope_ids_migration_and_transactional_reset () =
         "full reset_all clears all connections"
         (OAuth.list_connections provider ~user_id:1 = []) )
 
+let test_ssrf_ip_is_public () =
+  let ip_of_string s =
+    Eio_unix.Net.Ipaddr.of_unix (Unix.inet_addr_of_string s)
+  in
+  let non_public =
+    [ "64:ff9b:1::1"
+    ; "2001:db8::1"
+    ; "100::1"
+    ; "2002:7f00:1::1"
+    ; "2002:5db8:d822::1"
+    ; "2001::1"
+    ; "2001:2::1"
+    ; "2001:10::1"
+    ; "2001:20::1"
+    ; "3fff::1"
+    ; "::ffff:127.0.0.1"
+    ; "::ffff:10.0.0.1"
+    ; "64:ff9b::10.0.0.1"
+    ; "64:ff9b::169.254.169.254"
+    ; "fc00::1"
+    ; "fd12:3456::1"
+    ; "fe80::1"
+    ; "fec0::1"
+    ; "ff02::1"
+    ; "::"
+    ; "::1"
+    ; "::127.0.0.1"
+    ; "127.0.0.1"
+    ; "10.0.0.1"
+    ; "172.16.0.1"
+    ; "192.168.1.1"
+    ; "169.254.169.254"
+    ; "100.64.0.1"
+    ; "192.88.99.1"
+    ; "224.0.0.1" ]
+  in
+  List.iter
+    (fun addr ->
+      check
+        ("ip_is_public rejects " ^ addr)
+        (not (OAuth.ip_is_public (ip_of_string addr))) )
+    non_public ;
+  let public =
+    [ "2606:4700:4700::1111"
+    ; "2001:4860:4860::8888"
+    ; "::ffff:93.184.216.34"
+    ; "64:ff9b::93.184.216.34"
+    ; "93.184.216.34" ]
+  in
+  List.iter
+    (fun addr ->
+      check
+        ("ip_is_public accepts " ^ addr)
+        (OAuth.ip_is_public (ip_of_string addr)) )
+    public
+
+let test_refresh_token_grant_types_matrix () =
+  let clock = ref 1_700_000_000 in
+  let db, _, provider = make_test_provider ~clock () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+      let cases =
+        [(true, true); (true, false); (false, true); (false, false)]
+      in
+      List.iteri
+        (fun idx (client_has_refresh, scope_has_offline) ->
+          let label =
+            Printf.sprintf
+              "grant_types=%b scope_offline=%b"
+              client_has_refresh
+              scope_has_offline
+          in
+          let grant_types =
+            if client_has_refresh
+            then Some ["authorization_code"; "refresh_token"]
+            else Some ["authorization_code"]
+          in
+          let redirect_uri =
+            Printf.sprintf "https://matrix-%d.example.com/cb" idx
+          in
+          let client =
+            match
+              OAuth.register_client
+                provider
+                { client_name= Some ("Matrix Client " ^ string_of_int idx)
+                ; redirect_uris= [redirect_uri]
+                ; grant_types
+                ; response_types= None
+                ; token_endpoint_auth_method= Some "none"
+                ; client_uri= None }
+            with
+            | OAuth.Registered c -> c
+            | _ -> failwith ("expected registration for " ^ label)
+          in
+          let verifier =
+            Printf.sprintf
+              "matrix-verifier-%d-0123456789abcdefghijklmnopqrstuvwxyz"
+              idx
+          in
+          let challenge = OAuth.s256_challenge verifier in
+          let scope =
+            if scope_has_offline then "mcp:read offline_access" else "mcp:read"
+          in
+          let expect_offline = client_has_refresh && scope_has_offline in
+          let prompt =
+            match
+              OAuth.prepare_authorization
+                provider
+                { user_id= 1
+                ; session_id= "sess-m-" ^ string_of_int idx
+                ; client_id= client.client_id
+                ; redirect_uri
+                ; response_type= "code"
+                ; scope
+                ; state= "st-m"
+                ; code_challenge= challenge
+                ; code_challenge_method= "S256"
+                ; resource= "https://app.example.com/mcp" }
+            with
+            | OAuth.Prompt p -> p
+            | _ -> failwith ("expected prompt for " ^ label)
+          in
+          check
+            ("prompt.offline_access for " ^ label)
+            (prompt.offline_access = expect_offline) ;
+          let redirect_url =
+            match
+              OAuth.decide_authorization
+                provider
+                { user_id= 1
+                ; session_id= "sess-m-" ^ string_of_int idx
+                ; consent_id= prompt.consent_id
+                ; approve= true
+                ; grants= ["mcp:read"]
+                ; scope_ids= None }
+            with
+            | OAuth.Redirect u -> u
+            | _ -> failwith ("expected redirect for " ^ label)
+          in
+          let code = Option.get (extract_query_param redirect_url "code") in
+          let issued =
+            match
+              OAuth.exchange_token
+                provider
+                { grant_type= "authorization_code"
+                ; client_id= client.client_id
+                ; client_secret= None
+                ; auth_method= "none"
+                ; code= Some code
+                ; redirect_uri= Some redirect_uri
+                ; code_verifier= Some verifier
+                ; refresh_token= None
+                ; scope= None
+                ; resource= Some "https://app.example.com/mcp" }
+            with
+            | OAuth.Issued tok -> tok
+            | _ -> failwith ("expected token for " ^ label)
+          in
+          check
+            ("refresh_token presence for " ^ label)
+            (Option.is_some issued.refresh_token = expect_offline) ;
+          let scope_tokens = String.split_on_char ' ' issued.scope in
+          check
+            ("offline_access in issued scope for " ^ label)
+            (List.mem "offline_access" scope_tokens = expect_offline) ;
+          if not client_has_refresh
+          then
+            match
+              OAuth.exchange_token
+                provider
+                { grant_type= "refresh_token"
+                ; client_id= client.client_id
+                ; client_secret= None
+                ; auth_method= "none"
+                ; code= None
+                ; redirect_uri= None
+                ; code_verifier= None
+                ; refresh_token= Some "dgor_dummy"
+                ; scope= None
+                ; resource= None }
+            with
+            | OAuth.Token_error err ->
+                check
+                  ("refresh_token rejected for client without grant " ^ label)
+                  (err.code = "unauthorized_client")
+            | _ ->
+                check
+                  ("refresh_token should fail with unauthorized_client " ^ label)
+                  false )
+        cases ;
+      let client =
+        register_public_client
+          provider
+          ~redirect_uri:"https://downgrade.example.com/cb"
+          ()
+      in
+      let verifier =
+        "downgrade-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+      in
+      let _, issued =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri:"https://downgrade.example.com/cb"
+          ~user_id:1
+          ~session_id:"s-down"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let stmt =
+        Sqlite3.prepare
+          db
+          "UPDATE oauth_clients SET grant_types='[\"authorization_code\"]' \
+           WHERE client_id=?"
+      in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+        (fun () ->
+          ignore (Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT client.client_id)) ;
+          ignore (Sqlite3.step stmt) ) ;
+      match
+        OAuth.exchange_token
+          provider
+          { grant_type= "refresh_token"
+          ; client_id= client.client_id
+          ; client_secret= None
+          ; auth_method= "none"
+          ; code= None
+          ; redirect_uri= None
+          ; code_verifier= None
+          ; refresh_token= issued.refresh_token
+          ; scope= None
+          ; resource= None }
+      with
+      | OAuth.Token_error err ->
+          check
+            "refresh rejected when client grant_types loses refresh_token"
+            (err.code = "unauthorized_client")
+      | _ ->
+          check "refresh should be rejected after grant_types downgrade" false )
+
+let test_refresh_replay_history_preserved_while_active () =
+  let clock = ref 1_700_000_000 in
+  let db, _, provider = make_test_provider ~clock () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+      let redirect_uri = "https://longlived.example.com/cb" in
+      let client = register_public_client provider ~redirect_uri () in
+      let verifier =
+        "longlived-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+      in
+      let _, tok1 =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri
+          ~user_id:1
+          ~session_id:"s-long"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let rt1 = Option.get tok1.refresh_token in
+      let rotate rt =
+        match
+          OAuth.exchange_token
+            provider
+            { grant_type= "refresh_token"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= None
+            ; redirect_uri= None
+            ; code_verifier= None
+            ; refresh_token= Some rt
+            ; scope= None
+            ; resource= None }
+        with
+        | OAuth.Issued tok -> tok
+        | _ -> failwith "expected refresh rotation to succeed"
+      in
+      clock := !clock + (20 * 86400) ;
+      let tok2 = rotate rt1 in
+      let rt2 = Option.get tok2.refresh_token in
+      clock := !clock + (20 * 86400) ;
+      let tok3 = rotate rt2 in
+      let rt3 = Option.get tok3.refresh_token in
+      check
+        "latest access token active past original refresh token expiry"
+        (Option.is_some (OAuth.verify_access_token provider tok3.access_token)) ;
+      ( match
+          OAuth.exchange_token
+            provider
+            { grant_type= "refresh_token"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= None
+            ; redirect_uri= None
+            ; code_verifier= None
+            ; refresh_token= Some rt1
+            ; scope= None
+            ; resource= None }
+        with
+      | OAuth.Token_error err ->
+          check
+            "replaying expired oldest rotated token is rejected"
+            (err.code = "invalid_grant")
+      | _ -> check "replaying oldest rotated token should fail" false ) ;
+      check
+        "replay of oldest rotated token revokes latest access token"
+        (OAuth.verify_access_token provider tok3.access_token = None) ;
+      match
+        OAuth.exchange_token
+          provider
+          { grant_type= "refresh_token"
+          ; client_id= client.client_id
+          ; client_secret= None
+          ; auth_method= "none"
+          ; code= None
+          ; redirect_uri= None
+          ; code_verifier= None
+          ; refresh_token= Some rt3
+          ; scope= None
+          ; resource= None }
+      with
+      | OAuth.Token_error err ->
+          check
+            "replay of oldest rotated token revokes latest refresh token"
+            (err.code = "invalid_grant")
+      | _ -> check "latest refresh token should be revoked after replay" false )
+
+let with_temp_sqlite_path f =
+  let path =
+    Printf.sprintf
+      "/tmp/well_oauth_test_%d_%d.sqlite"
+      (Unix.getpid ())
+      (Random.int 1_000_000)
+  in
+  let remove_if_exists p =
+    try Unix.unlink p with
+    | Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      remove_if_exists path ;
+      remove_if_exists (path ^ "-wal") ;
+      remove_if_exists (path ^ "-shm") )
+    (fun () -> f path)
+
+let open_wal_db path =
+  let db = Sqlite3.db_open ~mutex:`FULL path in
+  ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL") ;
+  Sqlite3.busy_timeout db 0 ;
+  let runner : OAuth.db_runner = {run= (fun f -> f db)} in
+  (db, runner)
+
+let test_concurrent_wal_token_exchange () =
+  with_temp_sqlite_path (fun path ->
+      let db1, with_db1 = open_wal_db path in
+      let db2, with_db2 = open_wal_db path in
+      Fun.protect
+        ~finally:(fun () ->
+          ignore (Sqlite3.db_close db1) ;
+          ignore (Sqlite3.db_close db2) )
+        (fun () ->
+          let clock = ref 1_700_000_000 in
+          let _, _, provider1 =
+            make_test_provider ~clock ~db_opt:(Some (db1, with_db1)) ()
+          in
+          let _, _, provider2 =
+            make_test_provider ~clock ~db_opt:(Some (db2, with_db2)) ()
+          in
+          OAuth.ensure_schema provider1 ;
+          OAuth.ensure_schema provider2 ;
+          let redirect_uri = "https://wal.example.com/cb" in
+          let client = register_public_client provider1 ~redirect_uri () in
+          let verifier =
+            "wal-concurrency-verifier-0123456789abcdefghijklmnop"
+          in
+          let issue_auth_code sid =
+            let challenge = OAuth.s256_challenge verifier in
+            let prompt =
+              match
+                OAuth.prepare_authorization
+                  provider1
+                  { user_id= 1
+                  ; session_id= sid
+                  ; client_id= client.client_id
+                  ; redirect_uri
+                  ; response_type= "code"
+                  ; scope= "mcp:read offline_access"
+                  ; state= "st-wal"
+                  ; code_challenge= challenge
+                  ; code_challenge_method= "S256"
+                  ; resource= "https://app.example.com/mcp" }
+              with
+              | OAuth.Prompt p -> p
+              | _ -> failwith "expected prompt"
+            in
+            let url =
+              match
+                OAuth.decide_authorization
+                  provider1
+                  { user_id= 1
+                  ; session_id= sid
+                  ; consent_id= prompt.consent_id
+                  ; approve= true
+                  ; grants= ["mcp:read"]
+                  ; scope_ids= None }
+              with
+              | OAuth.Redirect u -> u
+              | _ -> failwith "expected redirect"
+            in
+            Option.get (extract_query_param url "code")
+          in
+          let code_busy = issue_auth_code "wal-busy" in
+          let lock_held = Atomic.make false in
+          let holder =
+            Domain.spawn (fun () ->
+                assert (Sqlite3.exec db1 "BEGIN IMMEDIATE" = Sqlite3.Rc.OK) ;
+                Atomic.set lock_held true ;
+                Unix.sleepf 0.04 ;
+                assert (Sqlite3.exec db1 "COMMIT" = Sqlite3.Rc.OK) )
+          in
+          while not (Atomic.get lock_held) do
+            Domain.cpu_relax ()
+          done ;
+          let busy_res =
+            OAuth.exchange_token
+              provider2
+              { grant_type= "authorization_code"
+              ; client_id= client.client_id
+              ; client_secret= None
+              ; auth_method= "none"
+              ; code= Some code_busy
+              ; redirect_uri= Some redirect_uri
+              ; code_verifier= Some verifier
+              ; refresh_token= None
+              ; scope= None
+              ; resource= Some "https://app.example.com/mcp" }
+          in
+          Domain.join holder ;
+          check
+            "exchange_token retries cleanly on SQLITE_BUSY in WAL"
+            ( match busy_res with
+            | OAuth.Issued _ -> true
+            | _ -> false ) ;
+          let code_race = issue_auth_code "wal-race" in
+          let ready = Atomic.make 0 in
+          let go = Atomic.make false in
+          let run_exchange prov =
+            ignore (Atomic.fetch_and_add ready 1) ;
+            while not (Atomic.get go) do
+              Domain.cpu_relax ()
+            done ;
+            OAuth.exchange_token
+              prov
+              { grant_type= "authorization_code"
+              ; client_id= client.client_id
+              ; client_secret= None
+              ; auth_method= "none"
+              ; code= Some code_race
+              ; redirect_uri= Some redirect_uri
+              ; code_verifier= Some verifier
+              ; refresh_token= None
+              ; scope= None
+              ; resource= Some "https://app.example.com/mcp" }
+          in
+          let d1 = Domain.spawn (fun () -> run_exchange provider1) in
+          let d2 = Domain.spawn (fun () -> run_exchange provider2) in
+          while Atomic.get ready < 2 do
+            Domain.cpu_relax ()
+          done ;
+          Atomic.set go true ;
+          let r1 = Domain.join d1 in
+          let r2 = Domain.join d2 in
+          let issued_opt, err_opt =
+            match (r1, r2) with
+            | OAuth.Issued tok, OAuth.Token_error err
+             |OAuth.Token_error err, OAuth.Issued tok ->
+                (Some tok, Some err)
+            | _ -> (None, None)
+          in
+          check
+            "concurrent auth code exchange yields exactly one Issued and one \
+             invalid_grant"
+            ( match (issued_opt, err_opt) with
+            | Some _, Some err -> err.code = "invalid_grant"
+            | _ -> false ) ;
+          ( match issued_opt with
+          | Some tok ->
+              check
+                "concurrent auth code replay revokes issued connection"
+                (OAuth.verify_access_token provider1 tok.access_token = None)
+          | None -> () ) ;
+          let _, initial_tok =
+            complete_auth_code_flow
+              provider1
+              ~client_id:client.client_id
+              ~redirect_uri
+              ~user_id:1
+              ~session_id:"wal-rt"
+              ~verifier
+              ~grants:["mcp:read"]
+              ~scope_ids:None
+              ()
+          in
+          let rt1 = Option.get initial_tok.refresh_token in
+          let rt_ready = Atomic.make 0 in
+          let rt_go = Atomic.make false in
+          let run_refresh prov =
+            ignore (Atomic.fetch_and_add rt_ready 1) ;
+            while not (Atomic.get rt_go) do
+              Domain.cpu_relax ()
+            done ;
+            OAuth.exchange_token
+              prov
+              { grant_type= "refresh_token"
+              ; client_id= client.client_id
+              ; client_secret= None
+              ; auth_method= "none"
+              ; code= None
+              ; redirect_uri= None
+              ; code_verifier= None
+              ; refresh_token= Some rt1
+              ; scope= None
+              ; resource= None }
+          in
+          let dr1 = Domain.spawn (fun () -> run_refresh provider1) in
+          let dr2 = Domain.spawn (fun () -> run_refresh provider2) in
+          while Atomic.get rt_ready < 2 do
+            Domain.cpu_relax ()
+          done ;
+          Atomic.set rt_go true ;
+          let rr1 = Domain.join dr1 in
+          let rr2 = Domain.join dr2 in
+          let rt_issued_opt, rt_err_opt =
+            match (rr1, rr2) with
+            | OAuth.Issued tok, OAuth.Token_error err
+             |OAuth.Token_error err, OAuth.Issued tok ->
+                (Some tok, Some err)
+            | _ -> (None, None)
+          in
+          check
+            "concurrent refresh rotation yields exactly one Issued and one \
+             invalid_grant"
+            ( match (rt_issued_opt, rt_err_opt) with
+            | Some _, Some err -> err.code = "invalid_grant"
+            | _ -> false ) ;
+          match rt_issued_opt with
+          | Some tok -> (
+              check
+                "concurrent refresh replay revokes new access token"
+                (OAuth.verify_access_token provider1 tok.access_token = None) ;
+              match
+                OAuth.exchange_token
+                  provider1
+                  { grant_type= "refresh_token"
+                  ; client_id= client.client_id
+                  ; client_secret= None
+                  ; auth_method= "none"
+                  ; code= None
+                  ; redirect_uri= None
+                  ; code_verifier= None
+                  ; refresh_token= tok.refresh_token
+                  ; scope= None
+                  ; resource= None }
+              with
+              | OAuth.Token_error err ->
+                  check
+                    "concurrent refresh replay revokes new refresh token"
+                    (err.code = "invalid_grant")
+              | _ -> check "new refresh token should be revoked" false )
+          | None -> () ) )
+
+let test_with_tx_uncommitted_read_consistency () =
+  with_temp_sqlite_path (fun path ->
+      let db_default, with_db_default = open_wal_db path in
+      let db_tx, with_tx = open_wal_db path in
+      Fun.protect
+        ~finally:(fun () ->
+          ignore (Sqlite3.exec db_tx "ROLLBACK") ;
+          ignore (Sqlite3.db_close db_tx) ;
+          ignore (Sqlite3.db_close db_default) )
+        (fun () ->
+          let _, _, provider =
+            make_test_provider ~db_opt:(Some (db_default, with_db_default)) ()
+          in
+          OAuth.ensure_schema provider ;
+          check
+            "open uncommitted outer transaction on tx connection"
+            (Sqlite3.exec db_tx "BEGIN IMMEDIATE" = Sqlite3.Rc.OK) ;
+          let redirect_uri = "https://uncommitted.example.com/cb" in
+          let client =
+            match
+              OAuth.register_client
+                ~with_tx
+                provider
+                { client_name= Some "Uncommitted Client"
+                ; redirect_uris= [redirect_uri]
+                ; grant_types= None
+                ; response_types= None
+                ; token_endpoint_auth_method= Some "none"
+                ; client_uri= None }
+            with
+            | OAuth.Registered c -> c
+            | _ -> failwith "expected client registered in tx"
+          in
+          let verifier = "uncommitted-tx-verifier-0123456789abcdefghijklmnop" in
+          let prompt =
+            match
+              OAuth.prepare_authorization
+                ~with_tx
+                provider
+                { user_id= 1
+                ; session_id= "s-tx"
+                ; client_id= client.client_id
+                ; redirect_uri
+                ; response_type= "code"
+                ; scope= "mcp:read offline_access"
+                ; state= "st-tx"
+                ; code_challenge= OAuth.s256_challenge verifier
+                ; code_challenge_method= "S256"
+                ; resource= "https://app.example.com/mcp" }
+            with
+            | OAuth.Prompt p -> p
+            | _ -> failwith "expected prompt seeing uncommitted client"
+          in
+          check
+            "prepare_authorization via ~with_tx sees uncommitted client"
+            (prompt.client_id = client.client_id) ;
+          let redirect_url =
+            match
+              OAuth.decide_authorization
+                ~with_tx
+                provider
+                { user_id= 1
+                ; session_id= "s-tx"
+                ; consent_id= prompt.consent_id
+                ; approve= true
+                ; grants= ["mcp:read"]
+                ; scope_ids= None }
+            with
+            | OAuth.Redirect u -> u
+            | _ -> failwith "expected redirect in tx"
+          in
+          let code = Option.get (extract_query_param redirect_url "code") in
+          let issued =
+            match
+              OAuth.exchange_token
+                ~with_tx
+                provider
+                { grant_type= "authorization_code"
+                ; client_id= client.client_id
+                ; client_secret= None
+                ; auth_method= "none"
+                ; code= Some code
+                ; redirect_uri= Some redirect_uri
+                ; code_verifier= Some verifier
+                ; refresh_token= None
+                ; scope= None
+                ; resource= Some "https://app.example.com/mcp" }
+            with
+            | OAuth.Issued tok -> tok
+            | _ -> failwith "expected issued token in tx"
+          in
+          check
+            "verify_access_token via ~with_tx sees uncommitted token"
+            (Option.is_some
+               (OAuth.verify_access_token ~with_tx provider issued.access_token) ) ;
+          check
+            "list_connections via ~with_tx sees uncommitted connection"
+            ( List.length (OAuth.list_connections ~with_tx provider ~user_id:1)
+            = 1 ) ;
+          check
+            "default connection cannot see uncommitted token"
+            (OAuth.verify_access_token provider issued.access_token = None) ) )
+
 let () =
+  Random.self_init () ;
   test_dcr_and_rate_limit () ;
   test_cimd_validation_and_fetch () ;
+  test_ssrf_ip_is_public () ;
   test_pkce_consent_grants_scopes_and_code_replay () ;
+  test_refresh_token_grant_types_matrix () ;
   test_refresh_rotation_reuse_and_confidential_client () ;
+  test_refresh_replay_history_preserved_while_active () ;
   test_inactive_user_and_connection_management () ;
   test_metadata_and_www_authenticate () ;
   test_scope_ids_migration_and_transactional_reset () ;
+  test_concurrent_wal_token_exchange () ;
+  test_with_tx_uncommitted_read_consistency () ;
   Printf.printf
     "\nOAuth 2.1 Provider tests: %d passed, %d failed\n%!"
     !pass

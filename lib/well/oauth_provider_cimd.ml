@@ -10,6 +10,8 @@ type resolved_cimd =
 open struct
   let max_body_bytes = 65536
 
+  let max_header_bytes = 16384
+
   let fetch_timeout_seconds = 5.0
 
   let default_cache_ttl = 300
@@ -27,6 +29,7 @@ open struct
 
   let is_reserved_ipv4 a b c =
     (a = 192 && b = 0 && (c = 0 || c = 2))
+    || (a = 192 && b = 88 && c = 99)
     || (a = 198 && (b = 18 || b = 19))
     || (a = 198 && b = 51 && c = 100)
     || (a = 203 && b = 0 && c = 113)
@@ -36,22 +39,23 @@ open struct
     ignore d ;
     not (is_private_ipv4 a b || is_reserved_ipv4 a b c)
 
-  let is_v4_mapped_prefix raw =
-    let rec zero_prefix i =
-      if i = 10 then true else Char.code raw.[i] = 0 && zero_prefix (i + 1)
+  let zero_range raw start stop =
+    let rec loop i =
+      if i = stop then true else Char.code raw.[i] = 0 && loop (i + 1)
     in
-    zero_prefix 0 && Char.code raw.[10] = 0xff && Char.code raw.[11] = 0xff
+    loop start
+
+  let is_v4_mapped_prefix raw =
+    zero_range raw 0 10
+    && Char.code raw.[10] = 0xff
+    && Char.code raw.[11] = 0xff
 
   let is_nat64_well_known_prefix raw =
     Char.code raw.[0] = 0x00
     && Char.code raw.[1] = 0x64
     && Char.code raw.[2] = 0xff
     && Char.code raw.[3] = 0x9b
-    &&
-    let rec zero_mid i =
-      if i = 12 then true else Char.code raw.[i] = 0 && zero_mid (i + 1)
-    in
-    zero_mid 4
+    && zero_range raw 4 12
 
   let is_public_ipv6 raw =
     if String.length raw <> 16
@@ -66,30 +70,50 @@ open struct
     else
       let b0 = Char.code raw.[0] in
       let b1 = Char.code raw.[1] in
-      let all_zero_15 =
-        let rec loop i =
-          if i = 15 then true else Char.code raw.[i] = 0 && loop (i + 1)
-        in
-        loop 0
+      let b2 = Char.code raw.[2] in
+      let b3 = Char.code raw.[3] in
+      let b4 = Char.code raw.[4] in
+      let b5 = Char.code raw.[5] in
+      let is_unspecified_loopback_or_v4_compat = zero_range raw 0 12 in
+      let is_v4_translated =
+        zero_range raw 0 8
+        && Char.code raw.[8] = 0xff
+        && Char.code raw.[9] = 0xff
+        && Char.code raw.[10] = 0x00
+        && Char.code raw.[11] = 0x00
       in
-      let is_unspecified_or_loopback =
-        all_zero_15 && (Char.code raw.[15] = 0 || Char.code raw.[15] = 1)
+      let is_nat64_local_use =
+        b0 = 0x00
+        && b1 = 0x64
+        && b2 = 0xff
+        && b3 = 0x9b
+        && b4 = 0x00
+        && b5 = 0x01
       in
+      let is_discard = b0 = 0x01 && b1 = 0x00 && zero_range raw 2 8 in
+      let is_ietf_protocol = b0 = 0x20 && b1 = 0x01 && b2 land 0xfe = 0x00 in
+      let is_doc = b0 = 0x20 && b1 = 0x01 && b2 = 0x0d && b3 = 0xb8 in
+      let is_doc_rfc9637 = b0 = 0x3f && b1 = 0xff && b2 land 0xf0 = 0x00 in
+      let is_6to4 = b0 = 0x20 && b1 = 0x02 in
       let is_ula = b0 land 0xfe = 0xfc in
       let is_link_local = b0 = 0xfe && b1 land 0xc0 = 0x80 in
+      let is_site_local = b0 = 0xfe && b1 land 0xc0 = 0xc0 in
       let is_multicast = b0 = 0xff in
-      let is_doc =
-        b0 = 0x20
-        && b1 = 0x01
-        && Char.code raw.[2] = 0x0d
-        && Char.code raw.[3] = 0xb8
-      in
-      not
-        ( is_unspecified_or_loopback
-        || is_ula
-        || is_link_local
-        || is_multicast
-        || is_doc )
+      let is_global_unicast = b0 land 0xe0 = 0x20 in
+      is_global_unicast
+      && not
+           ( is_unspecified_loopback_or_v4_compat
+           || is_v4_translated
+           || is_nat64_local_use
+           || is_discard
+           || is_ietf_protocol
+           || is_doc
+           || is_doc_rfc9637
+           || is_6to4
+           || is_ula
+           || is_link_local
+           || is_site_local
+           || is_multicast )
 
   let ip_is_public ip =
     let raw = (ip : Eio.Net.Ipaddr.v4v6 :> string) in
@@ -239,28 +263,28 @@ open struct
     | Body_too_large -> Error "Client metadata document exceeds size limit"
 
   let fetch_document ~allowed_addr url =
-    Env.with_timeout fetch_timeout_seconds (fun () ->
-        Eio.Switch.run (fun sw ->
-            let net = pinned_net ~allowed_addr in
-            let status, headers, iter =
-              Fetch.open_stream
-                ~sw
-                ~net
-                ~method_:"GET"
-                ~headers:
-                  [ ( "Accept"
-                    , "application/json, application/oauth-client-metadata+json"
-                    ) ]
-                url
-            in
-            if status <> 200
-            then Error "Client metadata document returned non-200 status"
-            else if not (is_json_content_type headers)
-            then Error "Client metadata document must be JSON"
-            else
-              match read_bounded_body iter with
-              | Error msg -> Error msg
-              | Ok body -> Ok (body, parse_cache_ttl headers) ) )
+    Eio.Switch.run (fun sw ->
+        let net = pinned_net ~allowed_addr in
+        let status, headers, iter =
+          Fetch.open_stream
+            ~sw
+            ~net
+            ~method_:"GET"
+            ~headers:
+              [ ( "Accept"
+                , "application/json, application/oauth-client-metadata+json" )
+              ]
+            ~max_header_bytes
+            url
+        in
+        if status <> 200
+        then Error "Client metadata document returned non-200 status"
+        else if not (is_json_content_type headers)
+        then Error "Client metadata document must be JSON"
+        else
+          match read_bounded_body iter with
+          | Error msg -> Error msg
+          | Ok body -> Ok (body, parse_cache_ttl headers) )
 
   let json_string_opt pairs key =
     match List.assoc_opt key pairs with
@@ -393,13 +417,18 @@ let resolve ?allowed_test_origin ~client_id () =
   | None -> Error "Invalid client metadata document URL"
   | Some parsed -> (
     try
-      match resolve_pinned_addr ?allowed_test_origin parsed with
-      | Error msg -> Error msg
-      | Ok allowed_addr -> (
-        match fetch_document ~allowed_addr client_id with
-        | Error msg -> Error msg
-        | Ok (body, cache_ttl_seconds) ->
-            validate_metadata ~expected_id:client_id ~cache_ttl_seconds body )
+      Env.with_timeout fetch_timeout_seconds (fun () ->
+          match resolve_pinned_addr ?allowed_test_origin parsed with
+          | Error msg -> Error msg
+          | Ok allowed_addr -> (
+            match fetch_document ~allowed_addr client_id with
+            | Error msg -> Error msg
+            | Ok (body, cache_ttl_seconds) ->
+                validate_metadata ~expected_id:client_id ~cache_ttl_seconds body
+            ) )
     with
     | Eio.Cancel.Cancelled _ as exn -> raise exn
+    | Eio.Time.Timeout -> Error "Client metadata document request timed out"
+    | Fetch.Headers_too_large ->
+        Error "Client metadata document headers exceed size limit"
     | _ -> Error "Failed to fetch client metadata document" )

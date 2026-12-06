@@ -223,9 +223,17 @@ open struct
   let configured_origin cfg = Uri.normalize_origin (cfg.public_base_url ())
 
   let resolve_origin ?origin cfg =
-    match origin with
-    | Some raw when String.trim raw <> "" -> Uri.normalize_origin raw
-    | _ -> configured_origin cfg
+    let configured = configured_origin cfg in
+    if configured <> ""
+    then configured
+    else
+      match origin with
+      | Some raw when String.trim raw <> "" -> Uri.normalize_origin raw
+      | _ -> ""
+
+  let default_protected_resource_metadata_path ~resource_path =
+    "/.well-known/oauth-protected-resource"
+    ^ Uri.normalize_resource_path resource_path
 
   let canonical_resource_of_cfg cfg =
     Uri.canonical_resource
@@ -252,7 +260,12 @@ open struct
 
   let run_read ?with_db ?with_tx provider f =
     ensure_schema_internal ?with_tx provider ;
-    let runner = Option.value ~default:provider.config.with_db with_db in
+    let runner =
+      match (with_db, with_tx) with
+      | Some db, _ -> db
+      | None, Some tx -> tx
+      | None, None -> provider.config.with_db
+    in
     runner.run f
 
   let run_write ?with_tx provider f =
@@ -536,7 +549,7 @@ open struct
     ; client_name= pending.client_name
     ; client_origin= pending.client_origin
     ; redirect_uri= pending.redirect_uri
-    ; offline_access= pending.issue_refresh_token
+    ; offline_access= pending.offline_access
     ; available_grants= consent_options_of_grants cfg pending.available_grants
     }
 
@@ -686,6 +699,9 @@ open struct
         | Ok () -> Ok ()
         | Error err -> Error (Token_error err)
       in
+      let effective_offline_access =
+        row.offline_access && List.mem "refresh_token" client.grant_types
+      in
       let connection_id =
         Store.create_connection
           db
@@ -694,7 +710,7 @@ open struct
           ~client_name:row.client_name
           ~resource:row.resource
           ~grants:row.grants
-          ~offline_access:row.offline_access
+          ~offline_access:effective_offline_access
           ~scope_ids:row.scope_ids
           ~now
       in
@@ -712,8 +728,8 @@ open struct
             db
             ~connection_id
             ~grants:row.grants
-            ~offline_access:row.offline_access
-            ~issue_refresh:row.issue_refresh_token
+            ~offline_access:effective_offline_access
+            ~issue_refresh:effective_offline_access
             ~now
         in
         Issued issued
@@ -724,25 +740,32 @@ open struct
       ~(client : Store.client_row)
       ~(req : exchange_token_request)
       ~now =
-    let code = Option.value ~default:"" req.code |> String.trim in
-    if code = ""
-    then Token_error (oauth_error "invalid_request" "code is required")
+    if not (List.mem "authorization_code" client.grant_types)
+    then
+      Token_error
+        (oauth_error
+           "unauthorized_client"
+           "Client is not authorized for authorization_code grant" )
     else
-      let code_hash = Crypto.sha256_hex code in
-      run_write ?with_tx provider (fun db ->
-          match Store.find_auth_code db ~code_hash with
-          | None ->
-              Token_error
-                (oauth_error "invalid_grant" "Invalid authorization code")
-          | Some row ->
-              handle_code_row
-                provider.config
-                db
-                ~code_hash
-                ~client
-                ~req
-                ~now
-                row )
+      let code = Option.value ~default:"" req.code |> String.trim in
+      if code = ""
+      then Token_error (oauth_error "invalid_request" "code is required")
+      else
+        let code_hash = Crypto.sha256_hex code in
+        run_write ?with_tx provider (fun db ->
+            match Store.find_auth_code db ~code_hash with
+            | None ->
+                Token_error
+                  (oauth_error "invalid_grant" "Invalid authorization code")
+            | Some row ->
+                handle_code_row
+                  provider.config
+                  db
+                  ~code_hash
+                  ~client
+                  ~req
+                  ~now
+                  row )
 
   let validate_refresh_scope cfg ~granted ~offline_access scope_opt =
     match Option.map String.trim scope_opt with
@@ -857,17 +880,26 @@ open struct
       ~(client : Store.client_row)
       ~(req : exchange_token_request)
       ~now =
-    let token = Option.value ~default:"" req.refresh_token |> String.trim in
-    if token = ""
-    then Token_error (oauth_error "invalid_request" "refresh_token is required")
+    if not (List.mem "refresh_token" client.grant_types)
+    then
+      Token_error
+        (oauth_error
+           "unauthorized_client"
+           "Client is not authorized for refresh_token grant" )
     else
-      let token_hash = Crypto.sha256_hex token in
-      run_write ?with_tx provider (fun db ->
-          match Store.find_refresh_token db ~token_hash with
-          | None ->
-              Token_error (oauth_error "invalid_grant" "Invalid refresh token")
-          | Some row ->
-              handle_refresh_row provider.config db ~client ~req ~now row )
+      let token = Option.value ~default:"" req.refresh_token |> String.trim in
+      if token = ""
+      then
+        Token_error (oauth_error "invalid_request" "refresh_token is required")
+      else
+        let token_hash = Crypto.sha256_hex token in
+        run_write ?with_tx provider (fun db ->
+            match Store.find_refresh_token db ~token_hash with
+            | None ->
+                Token_error
+                  (oauth_error "invalid_grant" "Invalid refresh token")
+            | Some row ->
+                handle_refresh_row provider.config db ~client ~req ~now row )
 
   let approve_pending_authorization
       cfg
@@ -987,112 +1019,61 @@ open struct
     match List.assoc_opt name params with
     | Some s when String.trim s <> "" -> Some (String.trim s)
     | _ -> None
-end
 
-let default_with_db : db_runner = {run= Db.with_well_db}
+  let parse_register_client_json_internal body :
+      (register_client_request, oauth_error) result =
+    if String.length body > max_dcr_metadata_bytes
+    then
+      Error
+        (oauth_error "invalid_client_metadata" "Registration payload too large")
+    else
+      match Yojson.Safe.from_string body with
+      | `Assoc pairs -> (
+        match
+          ( json_string_opt pairs "client_name"
+          , json_string_list_opt pairs "redirect_uris"
+          , json_string_list_opt pairs "grant_types"
+          , json_string_list_opt pairs "response_types"
+          , json_string_opt pairs "token_endpoint_auth_method"
+          , json_string_opt pairs "client_uri" )
+        with
+        | ( Ok client_name
+          , Ok (Some redirect_uris)
+          , Ok grant_types
+          , Ok response_types
+          , Ok token_endpoint_auth_method
+          , Ok client_uri ) ->
+            Ok
+              { client_name
+              ; redirect_uris
+              ; grant_types
+              ; response_types
+              ; token_endpoint_auth_method
+              ; client_uri }
+        | Ok _, Ok None, Ok _, Ok _, Ok _, Ok _ ->
+            Error
+              (oauth_error "invalid_redirect_uri" "redirect_uris is required")
+        | Error msg, _, _, _, _, _
+         |_, Error msg, _, _, _, _
+         |_, _, Error msg, _, _, _
+         |_, _, _, Error msg, _, _
+         |_, _, _, _, Error msg, _
+         |_, _, _, _, _, Error msg ->
+            Error (oauth_error "invalid_client_metadata" msg) )
+      | _ ->
+          Error
+            (oauth_error
+               "invalid_client_metadata"
+               "Request body must be a JSON object" )
+      | exception _ ->
+          Error (oauth_error "invalid_client_metadata" "Invalid JSON body")
 
-let default_with_tx (with_db : db_runner) : db_runner =
-  { run=
-      (fun f -> with_db.run (fun db -> Oauth_provider_store.with_savepoint db f))
-  }
-
-let make_config
-    ~public_base_url
-    ?(resource_path = "")
-    ?(resource_name = "")
-    ?(token_prefix = "woa_")
-    ?(refresh_token_prefix = "wor_")
-    ?(auth_code_prefix = "wac_")
-    ?(client_id_prefix = "wcl_")
-    ?(client_secret_prefix = "wcs_")
-    ?(supported_scopes = ["read"; "offline_access"])
-    ?available_grants
-    ?validate_grants
-    ?(normalize_scope_ids = default_normalize_scope_ids)
-    ?(is_user_active = fun ~user_id:_ -> true)
-    ?(now_s = fun () -> int_of_float (Unix.gettimeofday ()))
-    ?(with_db = default_with_db)
-    ?with_tx
-    ?(pending_ttl_seconds = 600)
-    ?(code_ttl_seconds = 120)
-    ?(access_token_ttl_seconds = 3600)
-    ?(refresh_token_ttl_seconds = 30 * 86400)
-    ?(dcr_rate_limit_per_minute = 60)
-    ?(cimd_allowed_test_origin = fun () -> None)
-    ?on_connection_use
-    ?(authorization_endpoint_path = "/oauth/authorize")
-    ?(token_endpoint_path = "/oauth/token")
-    ?(registration_endpoint_path = "/oauth/register")
-    ?(protected_resource_metadata_path =
-      "/.well-known/oauth-protected-resource")
-    () : config =
-  let available_grants =
-    Option.value
-      ~default:(fun () -> default_grants_of_scopes supported_scopes)
-      available_grants
-  in
-  let validate_grants =
-    Option.value
-      ~default:(default_validate_grants supported_scopes)
-      validate_grants
-  in
-  let with_tx = Option.value ~default:(default_with_tx with_db) with_tx in
-  { public_base_url
-  ; resource_path
-  ; resource_name
-  ; token_prefix
-  ; refresh_token_prefix
-  ; auth_code_prefix
-  ; client_id_prefix
-  ; client_secret_prefix
-  ; supported_scopes
-  ; available_grants
-  ; validate_grants
-  ; normalize_scope_ids
-  ; is_user_active
-  ; now_s
-  ; with_db
-  ; with_tx
-  ; pending_ttl_seconds
-  ; code_ttl_seconds
-  ; access_token_ttl_seconds
-  ; refresh_token_ttl_seconds
-  ; dcr_rate_limit_per_minute
-  ; cimd_allowed_test_origin
-  ; on_connection_use
-  ; authorization_endpoint_path
-  ; token_endpoint_path
-  ; registration_endpoint_path
-  ; protected_resource_metadata_path }
-
-let create (config : config) : t =
-  { config
-  ; schema_ready= Atomic.make false
-  ; schema_mu= Mutex.create ()
-  ; dcr_rate_mu= Mutex.create ()
-  ; dcr_rate_table= Hashtbl.create 64
-  ; dcr_rate_ops= ref 0 }
-
-let config (provider : t) = provider.config
-
-let ensure_schema ?with_tx provider = ensure_schema_internal ?with_tx provider
-
-let canonical_resource provider = canonical_resource_of_cfg provider.config
-
-let matches_resource provider raw = matches_resource_of_cfg provider.config raw
-
-let register_client
-    ?with_tx
-    ?(client_ip = "direct")
-    provider
-    (req : register_client_request) : register_client_result =
-  let cfg = provider.config in
-  let now = cfg.now_s () in
-  if not (dcr_rate_allowed provider ~client_ip ~now)
-  then
-    Rate_limited
-      (oauth_error "invalid_request" "Too many registration requests")
-  else
+  let register_client_unchecked
+      ?with_tx
+      provider
+      ~now
+      (req : register_client_request) : register_client_result =
+    let cfg = provider.config in
     let@ () =
       match validate_dcr_size req with
       | Ok () -> Ok ()
@@ -1195,6 +1176,125 @@ let register_client
            ~client_secret:secret
            ~client_secret_expires_at:0
            row )
+end
+
+let default_with_db : db_runner = {run= Db.with_well_db}
+
+let default_with_tx (with_db : db_runner) : db_runner =
+  {run= (fun f -> with_db.run (fun db -> Oauth_provider_store.with_tx db f))}
+
+let make_config
+    ~public_base_url
+    ?(resource_path = "")
+    ?(resource_name = "")
+    ?(token_prefix = "woa_")
+    ?(refresh_token_prefix = "wor_")
+    ?(auth_code_prefix = "wac_")
+    ?(client_id_prefix = "wcl_")
+    ?(client_secret_prefix = "wcs_")
+    ?(supported_scopes = ["read"; "offline_access"])
+    ?available_grants
+    ?validate_grants
+    ?(normalize_scope_ids = default_normalize_scope_ids)
+    ~is_user_active
+    ?(now_s = fun () -> int_of_float (Unix.gettimeofday ()))
+    ?(with_db = default_with_db)
+    ?with_tx
+    ?(pending_ttl_seconds = 600)
+    ?(code_ttl_seconds = 120)
+    ?(access_token_ttl_seconds = 3600)
+    ?(refresh_token_ttl_seconds = 30 * 86400)
+    ?(dcr_rate_limit_per_minute = 60)
+    ?(cimd_allowed_test_origin = fun () -> None)
+    ?on_connection_use
+    ?(authorization_endpoint_path = "/oauth/authorize")
+    ?(token_endpoint_path = "/oauth/token")
+    ?(registration_endpoint_path = "/oauth/register")
+    ?protected_resource_metadata_path
+    () : config =
+  let available_grants =
+    Option.value
+      ~default:(fun () -> default_grants_of_scopes supported_scopes)
+      available_grants
+  in
+  let validate_grants =
+    Option.value
+      ~default:(default_validate_grants supported_scopes)
+      validate_grants
+  in
+  let with_tx = Option.value ~default:(default_with_tx with_db) with_tx in
+  let protected_resource_metadata_path =
+    Option.value
+      ~default:(default_protected_resource_metadata_path ~resource_path)
+      protected_resource_metadata_path
+  in
+  { public_base_url
+  ; resource_path
+  ; resource_name
+  ; token_prefix
+  ; refresh_token_prefix
+  ; auth_code_prefix
+  ; client_id_prefix
+  ; client_secret_prefix
+  ; supported_scopes
+  ; available_grants
+  ; validate_grants
+  ; normalize_scope_ids
+  ; is_user_active
+  ; now_s
+  ; with_db
+  ; with_tx
+  ; pending_ttl_seconds
+  ; code_ttl_seconds
+  ; access_token_ttl_seconds
+  ; refresh_token_ttl_seconds
+  ; dcr_rate_limit_per_minute
+  ; cimd_allowed_test_origin
+  ; on_connection_use
+  ; authorization_endpoint_path
+  ; token_endpoint_path
+  ; registration_endpoint_path
+  ; protected_resource_metadata_path }
+
+let create (config : config) : t =
+  { config
+  ; schema_ready= Atomic.make false
+  ; schema_mu= Mutex.create ()
+  ; dcr_rate_mu= Mutex.create ()
+  ; dcr_rate_table= Hashtbl.create 64
+  ; dcr_rate_ops= ref 0 }
+
+let config (provider : t) = provider.config
+
+let ensure_schema ?with_tx provider = ensure_schema_internal ?with_tx provider
+
+let canonical_resource provider = canonical_resource_of_cfg provider.config
+
+let matches_resource provider raw = matches_resource_of_cfg provider.config raw
+
+let register_client
+    ?with_tx
+    ?(client_ip = "direct")
+    provider
+    (req : register_client_request) : register_client_result =
+  let now = provider.config.now_s () in
+  if not (dcr_rate_allowed provider ~client_ip ~now)
+  then
+    Rate_limited
+      (oauth_error "invalid_request" "Too many registration requests")
+  else register_client_unchecked ?with_tx provider ~now req
+
+let register_client_json ?with_tx ?(client_ip = "direct") provider raw_body :
+    register_client_result =
+  let now = provider.config.now_s () in
+  if not (dcr_rate_allowed provider ~client_ip ~now)
+  then
+    Rate_limited
+      (oauth_error "invalid_request" "Too many registration requests")
+  else
+    match parse_register_client_json_internal raw_body with
+    | Error err -> Invalid err
+    | Ok req -> register_client_unchecked ?with_tx provider ~now req
 
 let prepare_authorization
     ?with_db
@@ -1241,7 +1341,7 @@ let prepare_authorization
               "invalid_redirect_uri"
               "redirect_uri is not registered for this client" ) )
   in
-  let@ offline_access =
+  let@ requested_offline_access =
     match validate_authorize_params cfg req with
     | Ok offline_access -> Ok offline_access
     | Error (code, description) ->
@@ -1250,9 +1350,10 @@ let prepare_authorization
   in
   let consent_id = Oauth_provider_crypto.random_hex 32 in
   let available_grants = List.map fst (cfg.available_grants ()) in
-  let issue_refresh_token =
-    offline_access || List.mem "refresh_token" client.grant_types
+  let offline_access =
+    requested_offline_access && List.mem "refresh_token" client.grant_types
   in
+  let issue_refresh_token = offline_access in
   let pending : Oauth_provider_store.pending_auth_row =
     { consent_hash= Oauth_provider_crypto.sha256_hex consent_id
     ; owner_id= req.user_id
@@ -1385,9 +1486,9 @@ let verify_access_token ?with_db ?with_tx provider secret :
           ; scope_ids= row.scope_ids }
     | _ -> None
 
-let list_connections ?with_db provider ~user_id : connection list =
+let list_connections ?with_db ?with_tx provider ~user_id : connection list =
   let rows =
-    run_read ?with_db provider (fun db ->
+    run_read ?with_db ?with_tx provider (fun db ->
         Oauth_provider_store.list_connections db ~owner_id:user_id )
   in
   List.map connection_of_row rows
@@ -1501,6 +1602,8 @@ let is_cimd_client_id = Oauth_provider_uri.is_cimd_client_id
 let valid_cimd_url ?allowed_test_origin raw =
   Option.is_some (Oauth_provider_uri.parse_cimd_url ?allowed_test_origin raw)
 
+let ip_is_public = Oauth_provider_cimd.ip_is_public
+
 let append_query_params = Oauth_provider_uri.append_query_params
 
 let oauth_error_to_yojson (err : oauth_error) : Yojson.Safe.t =
@@ -1548,47 +1651,7 @@ let issued_token_to_yojson (issued : issued_token) : Yojson.Safe.t =
   in
   `Assoc fields
 
-let parse_register_client_json body :
-    (register_client_request, oauth_error) result =
-  match Yojson.Safe.from_string body with
-  | `Assoc pairs -> (
-    match
-      ( json_string_opt pairs "client_name"
-      , json_string_list_opt pairs "redirect_uris"
-      , json_string_list_opt pairs "grant_types"
-      , json_string_list_opt pairs "response_types"
-      , json_string_opt pairs "token_endpoint_auth_method"
-      , json_string_opt pairs "client_uri" )
-    with
-    | ( Ok client_name
-      , Ok (Some redirect_uris)
-      , Ok grant_types
-      , Ok response_types
-      , Ok token_endpoint_auth_method
-      , Ok client_uri ) ->
-        Ok
-          { client_name
-          ; redirect_uris
-          ; grant_types
-          ; response_types
-          ; token_endpoint_auth_method
-          ; client_uri }
-    | Ok _, Ok None, Ok _, Ok _, Ok _, Ok _ ->
-        Error (oauth_error "invalid_redirect_uri" "redirect_uris is required")
-    | Error msg, _, _, _, _, _
-     |_, Error msg, _, _, _, _
-     |_, _, Error msg, _, _, _
-     |_, _, _, Error msg, _, _
-     |_, _, _, _, Error msg, _
-     |_, _, _, _, _, Error msg ->
-        Error (oauth_error "invalid_client_metadata" msg) )
-  | _ ->
-      Error
-        (oauth_error
-           "invalid_client_metadata"
-           "Request body must be a JSON object" )
-  | exception _ ->
-      Error (oauth_error "invalid_client_metadata" "Invalid JSON body")
+let parse_register_client_json = parse_register_client_json_internal
 
 let parse_basic_auth_header = function
   | None -> Ok None

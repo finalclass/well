@@ -185,6 +185,50 @@ open struct
 
   let savepoint_counter = Atomic.make 0
 
+  let is_busy_rc = function
+    | Sqlite3.Rc.BUSY
+     |Sqlite3.Rc.LOCKED ->
+        true
+    | _ -> false
+
+  let string_contains_sub ~needle haystack =
+    let nlen = String.length needle in
+    let hlen = String.length haystack in
+    if nlen = 0
+    then true
+    else if nlen > hlen
+    then false
+    else
+      let rec loop i =
+        if i + nlen > hlen
+        then false
+        else if String.sub haystack i nlen = needle
+        then true
+        else loop (i + 1)
+      in
+      loop 0
+
+  let is_within_transaction_error msg =
+    string_contains_sub
+      ~needle:"within a transaction"
+      (String.lowercase_ascii msg)
+
+  let retry_backoff_sleep attempt =
+    let delay_ms = min 50 (2 lsl min attempt 5) in
+    Unix.sleepf (float_of_int delay_ms /. 1000.0)
+
+  let exec_with_busy_retry db sql =
+    let max_attempts = 40 in
+    let rec loop attempt =
+      match Sqlite3.exec db sql with
+      | Sqlite3.Rc.OK -> Sqlite3.Rc.OK
+      | rc when is_busy_rc rc && attempt < max_attempts ->
+          retry_backoff_sleep attempt ;
+          loop (attempt + 1)
+      | rc -> rc
+    in
+    loop 0
+
   let exec_sql db sql =
     match Sqlite3.exec db sql with
     | Sqlite3.Rc.OK -> ()
@@ -321,6 +365,33 @@ let with_savepoint db f =
       exec_sql db ("RELEASE SAVEPOINT " ^ sp) ;
       committed := true ;
       result )
+
+let with_tx db f =
+  match exec_with_busy_retry db "BEGIN IMMEDIATE" with
+  | Sqlite3.Rc.OK ->
+      let committed = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !committed then ignore (Sqlite3.exec db "ROLLBACK") )
+        (fun () ->
+          let result = f db in
+          ( match exec_with_busy_retry db "COMMIT" with
+          | Sqlite3.Rc.OK -> committed := true
+          | rc ->
+              failwith
+                (Printf.sprintf
+                   "OAuth SQLite COMMIT error (%s): %s"
+                   (Sqlite3.Rc.to_string rc)
+                   (Sqlite3.errmsg db) ) ) ;
+          result )
+  | Sqlite3.Rc.ERROR when is_within_transaction_error (Sqlite3.errmsg db) ->
+      with_savepoint db f
+  | rc ->
+      failwith
+        (Printf.sprintf
+           "OAuth SQLite error (%s): %s"
+           (Sqlite3.Rc.to_string rc)
+           (Sqlite3.errmsg db) )
 
 let ensure_schema_on_db db =
   exec_sql db schema_sql ;
@@ -570,10 +641,6 @@ let insert_access_token db ~connection_id ~token_hash ~grants ~now ~expires_at =
 let insert_refresh_token db ~connection_id ~token_hash ~now ~expires_at =
   exec
     db
-    "DELETE FROM oauth_refresh_tokens WHERE expires_at < ?"
-    [Sqlite3.Data.INT (Int64.of_int (now - 86400))] ;
-  exec
-    db
     "INSERT INTO oauth_refresh_tokens \
      (connection_id,token_hash,created_at,expires_at,rotated_at,revoked_at) \
      VALUES (?,?,?,?,NULL,NULL)"
@@ -581,7 +648,15 @@ let insert_refresh_token db ~connection_id ~token_hash ~now ~expires_at =
       [ INT (Int64.of_int connection_id)
       ; TEXT token_hash
       ; INT (Int64.of_int now)
-      ; INT (Int64.of_int expires_at) ]
+      ; INT (Int64.of_int expires_at) ] ;
+  exec
+    db
+    "DELETE FROM oauth_refresh_tokens WHERE expires_at < ? AND NOT EXISTS \
+     (SELECT 1 FROM oauth_refresh_tokens active JOIN oauth_connections c ON \
+     c.id = active.connection_id WHERE active.connection_id = \
+     oauth_refresh_tokens.connection_id AND c.revoked_at IS NULL AND \
+     active.revoked_at IS NULL AND active.expires_at > ?)"
+    Sqlite3.Data.[INT (Int64.of_int (now - 86400)); INT (Int64.of_int now)]
 
 let revoke_connection_by_id db ~connection_id ~now =
   exec

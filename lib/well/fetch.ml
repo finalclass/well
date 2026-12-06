@@ -9,6 +9,8 @@ type fetch_response = {
   body : string;
 }
 
+exception Headers_too_large
+
 type parsed_url = {
   p_scheme : string;
   p_host : string;
@@ -120,8 +122,25 @@ let read_line_crlf reader =
     String.sub line 0 (String.length line - 1)
   else line
 
-let parse_status reader =
-  let line = read_line_crlf reader in
+let read_line_crlf_bounded ~max_bytes reader =
+  let buf = Buffer.create 128 in
+  let rec loop remaining =
+    if remaining <= 0 then raise Headers_too_large;
+    let c = Eio.Buf_read.any_char reader in
+    if c = '\n' then
+      let s = Buffer.contents buf in
+      let len = String.length s in
+      let consumed = len + 1 in
+      if len > 0 && s.[len - 1] = '\r' then
+        (String.sub s 0 (len - 1), consumed)
+      else (s, consumed)
+    else (
+      Buffer.add_char buf c;
+      loop (remaining - 1))
+  in
+  loop max_bytes
+
+let status_code_of_line line =
   match String.index_opt line ' ' with
   | None -> 0
   | Some i ->
@@ -132,22 +151,33 @@ let parse_status reader =
           Option.value ~default:0
             (int_of_string_opt (String.sub rest 0 j)))
 
-let parse_headers reader =
-  let rec go acc =
-    let line = read_line_crlf reader in
+let parse_status reader =
+  status_code_of_line (read_line_crlf reader)
+
+let parse_status_bounded ~max_bytes reader =
+  let line, consumed = read_line_crlf_bounded ~max_bytes reader in
+  (status_code_of_line line, consumed)
+
+let parse_headers ?(max_bytes = 64 * 1024) ?(max_count = 200) reader =
+  let rec go acc count remaining =
+    let line, consumed = read_line_crlf_bounded ~max_bytes:remaining reader in
     if line = "" then List.rev acc
     else
-      match String.index_opt line ':' with
-      | None -> go acc
-      | Some i ->
-          let name = String.sub line 0 i |> String.lowercase_ascii in
-          let value =
-            String.sub line (i + 1) (String.length line - i - 1)
-            |> String.trim
-          in
-          go ((name, value) :: acc)
+      let count = count + 1 in
+      if count > max_count then raise Headers_too_large
+      else
+        let remaining = remaining - consumed in
+        match String.index_opt line ':' with
+        | None -> go acc count remaining
+        | Some i ->
+            let name = String.sub line 0 i |> String.lowercase_ascii in
+            let value =
+              String.sub line (i + 1) (String.length line - i - 1)
+              |> String.trim
+            in
+            go ((name, value) :: acc) count remaining
   in
-  go []
+  go [] 0 max_bytes
 
 let read_chunked_body reader =
   let buf = Buffer.create 4096 in
@@ -358,7 +388,8 @@ let iter_body ~method_ reader hdrs on_data =
 
 (** Open a streaming GET/POST. Status and headers are available before [iter]
     reads the body. The connection is bound to [sw]. *)
-let open_stream ~sw ~net ?(method_ = "GET") ?(headers = []) ?(body = "") url =
+let open_stream ~sw ~net ?(method_ = "GET") ?(headers = []) ?(body = "")
+    ?(max_header_bytes = 64 * 1024) url =
   let parsed = parse_url url in
   let req_str =
     build_request ~method_ ~host:parsed.p_host ~port:parsed.p_port
@@ -369,8 +400,12 @@ let open_stream ~sw ~net ?(method_ = "GET") ?(headers = []) ?(body = "") url =
   let attach flow =
     Eio.Flow.copy_string req_str flow;
     let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
-    let status = parse_status reader in
-    let resp_hdrs = parse_headers reader in
+    let status, status_bytes =
+      parse_status_bounded ~max_bytes:max_header_bytes reader
+    in
+    let resp_hdrs =
+      parse_headers ~max_bytes:(max 0 (max_header_bytes - status_bytes)) reader
+    in
     let iter on_data = iter_body ~method_ reader resp_hdrs on_data in
     (status, resp_hdrs, iter)
   in
