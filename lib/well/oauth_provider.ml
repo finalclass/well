@@ -33,6 +33,8 @@ type config =
 type t =
   { config: config
   ; schema_ready: bool Atomic.t
+  ; schema_eio_mu: Eio.Mutex.t
+  ; schema_sys_mu: Mutex.t
   ; dcr_rate_mu: Mutex.t
   ; dcr_rate_table: (string, int list) Hashtbl.t
   ; dcr_rate_ops: int ref }
@@ -245,14 +247,33 @@ open struct
       ~resource_path:cfg.resource_path
       raw
 
+  let protect_cooperative eio_mu sys_mu f =
+    let in_eio =
+      try
+        Eio.Fiber.check () ;
+        true
+      with
+      | Eio.Cancel.Cancelled _ as exn -> raise exn
+      | Stdlib.Effect.Unhandled _ -> false
+    in
+    if in_eio
+    then Eio.Mutex.use_rw ~protect:true eio_mu f
+    else Mutex.protect sys_mu f
+
   let ensure_schema_internal ?with_tx provider =
     match with_tx with
     | Some tx -> tx.run Store.ensure_schema_on_db
     | None ->
         if not (Atomic.get provider.schema_ready)
-        then (
-          provider.config.with_tx.run Store.ensure_schema_on_db ;
-          Atomic.set provider.schema_ready true )
+        then
+          protect_cooperative
+            provider.schema_eio_mu
+            provider.schema_sys_mu
+            (fun () ->
+              if not (Atomic.get provider.schema_ready)
+              then (
+                provider.config.with_tx.run Store.ensure_schema_on_db ;
+                Atomic.set provider.schema_ready true ) )
 
   let run_read ?with_db ?with_tx provider f =
     ensure_schema_internal ?with_tx provider ;
@@ -1198,7 +1219,12 @@ end
 let default_with_db : db_runner = {run= Db.with_well_db}
 
 let default_with_tx (with_db : db_runner) : db_runner =
-  {run= (fun f -> with_db.run (fun db -> Oauth_provider_store.with_tx db f))}
+  let eio_mu = Eio.Mutex.create () in
+  let sys_mu = Mutex.create () in
+  { run=
+      (fun f ->
+        protect_cooperative eio_mu sys_mu (fun () ->
+            with_db.run (fun db -> Oauth_provider_store.with_tx db f) ) ) }
 
 let make_config
     ~public_base_url
@@ -1276,6 +1302,8 @@ let make_config
 let create (config : config) : t =
   { config
   ; schema_ready= Atomic.make false
+  ; schema_eio_mu= Eio.Mutex.create ()
+  ; schema_sys_mu= Mutex.create ()
   ; dcr_rate_mu= Mutex.create ()
   ; dcr_rate_table= Hashtbl.create 64
   ; dcr_rate_ops= ref 0 }

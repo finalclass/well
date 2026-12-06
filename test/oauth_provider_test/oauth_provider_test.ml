@@ -2625,6 +2625,81 @@ let test_eio_cooperative_busy_retry () =
                 | Some (OAuth.Issued _) -> true
                 | _ -> false ) ) ) )
 
+let test_rollback_journal_cancelled_schema_init () =
+  let db_path = Filename.temp_file "well_oauth_rollback_init_" ".sqlite" in
+  let cleanup () =
+    List.iter
+      (fun p ->
+        if Sys.file_exists p
+        then
+          try Sys.remove p with
+          | _ -> () )
+      [db_path; db_path ^ "-journal"]
+  in
+  Fun.protect ~finally:cleanup (fun () ->
+      Eio_main.run (fun env ->
+          Well.Env.set env ;
+          let db_reader = Sqlite3.db_open db_path in
+          let db_shared = Sqlite3.db_open db_path in
+          Fun.protect
+            ~finally:(fun () ->
+              ignore (Sqlite3.db_close db_shared) ;
+              ignore (Sqlite3.db_close db_reader) )
+            (fun () ->
+              ignore (Sqlite3.exec db_reader "PRAGMA journal_mode=DELETE") ;
+              ignore (Sqlite3.exec db_reader "CREATE TABLE seed (x INTEGER)") ;
+              ignore (Sqlite3.exec db_shared "PRAGMA busy_timeout=0") ;
+              ignore (Sqlite3.exec db_reader "BEGIN") ;
+              ignore (Sqlite3.exec db_reader "SELECT * FROM seed") ;
+              let with_shared : OAuth.db_runner =
+                {run= (fun f -> f db_shared)}
+              in
+              let clock = ref 1_700_000_000 in
+              let _, _, provider =
+                make_test_provider
+                  ~clock
+                  ~db_opt:(Some (db_shared, with_shared))
+                  ()
+              in
+              let fiber1_cancelled = ref false in
+              let fiber2_succeeded = ref false in
+              Eio.Fiber.all
+                [ (fun () ->
+                    try
+                      Eio.Switch.run (fun sw ->
+                          Eio.Fiber.fork ~sw (fun () ->
+                              Well.Env.sleep 0.015 ;
+                              Eio.Switch.fail sw Exit ) ;
+                          OAuth.ensure_schema provider )
+                    with
+                    | Exit -> fiber1_cancelled := true )
+                ; (fun () ->
+                    Well.Env.sleep 0.005 ;
+                    ignore (OAuth.list_connections provider ~user_id:1) ;
+                    fiber2_succeeded := true )
+                ; (fun () ->
+                    Well.Env.sleep 0.030 ;
+                    ignore (Sqlite3.exec db_reader "COMMIT") ) ] ;
+              check
+                "rollback-journal fiber1 cancelled during COMMIT BUSY retry"
+                !fiber1_cancelled ;
+              check
+                "rollback-journal fiber2 serialized and initialized schema \
+                 after rollback"
+                !fiber2_succeeded ;
+              let has_table =
+                query_opt_int
+                  db_shared
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND \
+                   name='oauth_connections'"
+                  []
+                = Some 1
+              in
+              check
+                "oauth_connections table exists and committed after fiber1 \
+                 rollback"
+                has_table ) ) )
+
 let test_refresh_pruning_indexed_and_legacy_migration () =
   let clock = ref 1_700_000_000 in
   let db, _, provider = make_test_provider ~clock () in
@@ -2886,6 +2961,7 @@ let () =
   test_scope_ids_migration_and_transactional_reset () ;
   test_concurrent_wal_token_exchange () ;
   test_eio_cooperative_busy_retry () ;
+  test_rollback_journal_cancelled_schema_init () ;
   test_with_tx_uncommitted_read_consistency () ;
   Printf.printf
     "\nOAuth 2.1 Provider tests: %d passed, %d failed\n%!"
