@@ -235,14 +235,14 @@ open struct
     "/.well-known/oauth-protected-resource"
     ^ Uri.normalize_resource_path resource_path
 
-  let canonical_resource_of_cfg cfg =
+  let canonical_resource_of_cfg ?origin cfg =
     Uri.canonical_resource
-      ~origin:(configured_origin cfg)
+      ~origin:(resolve_origin ?origin cfg)
       ~resource_path:cfg.resource_path
 
-  let matches_resource_of_cfg cfg raw =
+  let matches_resource_of_cfg ?origin cfg raw =
     Uri.matches_resource
-      ~origin:(configured_origin cfg)
+      ~origin:(resolve_origin ?origin cfg)
       ~resource_path:cfg.resource_path
       raw
 
@@ -553,7 +553,8 @@ open struct
     ; available_grants= consent_options_of_grants cfg pending.available_grants
     }
 
-  let validate_authorize_params cfg (req : prepare_authorization_request) =
+  let validate_authorize_params ?origin cfg (req : prepare_authorization_request)
+      =
     if String.trim req.response_type <> "code"
     then
       Error ("unsupported_response_type", "Only response_type=code is supported")
@@ -561,7 +562,7 @@ open struct
     then Error ("invalid_request", "PKCE code_challenge_method must be S256")
     else if not (Crypto.valid_code_challenge (String.trim req.code_challenge))
     then Error ("invalid_request", "Valid PKCE code_challenge is required")
-    else if not (matches_resource_of_cfg cfg req.resource)
+    else if not (matches_resource_of_cfg ?origin cfg req.resource)
     then
       Error ("invalid_target", "Resource indicator does not match this server")
     else
@@ -652,17 +653,18 @@ open struct
     else Ok ()
 
   let check_code_exchange_state
+      ?origin
       cfg
       (code_row : Store.auth_code_row)
       ~(req : exchange_token_request)
       ~now =
     let resource = Option.value ~default:"" req.resource |> String.trim in
-    let current_resource = canonical_resource_of_cfg cfg in
+    let current_resource = canonical_resource_of_cfg ?origin cfg in
     if code_row.expires_at <= now
     then Error (oauth_error "invalid_grant" "Authorization code expired")
     else if not (String.equal code_row.resource current_resource)
     then Error (oauth_error "invalid_target" "Resource indicator mismatch")
-    else if resource <> "" && not (matches_resource_of_cfg cfg resource)
+    else if resource <> "" && not (matches_resource_of_cfg ?origin cfg resource)
     then Error (oauth_error "invalid_target" "Resource indicator mismatch")
     else if not (cfg.validate_grants code_row.grants)
     then
@@ -672,6 +674,7 @@ open struct
     else Ok ()
 
   let handle_code_row
+      ?origin
       cfg
       db
       ~code_hash
@@ -695,7 +698,7 @@ open struct
       )
     else
       let@ () =
-        match check_code_exchange_state cfg row ~req ~now with
+        match check_code_exchange_state ?origin cfg row ~req ~now with
         | Ok () -> Ok ()
         | Error err -> Error (Token_error err)
       in
@@ -736,6 +739,7 @@ open struct
 
   let exchange_authorization_code
       ?with_tx
+      ?origin
       provider
       ~(client : Store.client_row)
       ~(req : exchange_token_request)
@@ -759,6 +763,7 @@ open struct
                   (oauth_error "invalid_grant" "Invalid authorization code")
             | Some row ->
                 handle_code_row
+                  ?origin
                   provider.config
                   db
                   ~code_hash
@@ -809,21 +814,28 @@ open struct
             Ok (effective_grants, effective_offline)
 
   let check_refresh_state
+      ?origin
       cfg
       (row : Store.refresh_token_lookup)
       ~(req : exchange_token_request)
       ~now =
     let resource = Option.value ~default:"" req.resource |> String.trim in
-    let current_resource = canonical_resource_of_cfg cfg in
+    let current_resource = canonical_resource_of_cfg ?origin cfg in
     if
       Option.is_some row.token_revoked_at
       || Option.is_some row.connection_revoked_at
     then Error (oauth_error "invalid_grant" "Connection has been revoked")
+    else if not row.offline_access
+    then
+      Error
+        (oauth_error
+           "invalid_grant"
+           "Offline access is not enabled for this connection" )
     else if row.token_expires_at <= now
     then Error (oauth_error "invalid_grant" "Refresh token expired")
     else if not (String.equal row.resource current_resource)
     then Error (oauth_error "invalid_target" "Resource indicator mismatch")
-    else if resource <> "" && not (matches_resource_of_cfg cfg resource)
+    else if resource <> "" && not (matches_resource_of_cfg ?origin cfg resource)
     then Error (oauth_error "invalid_target" "Resource indicator mismatch")
     else if not (cfg.is_user_active ~user_id:row.owner_id)
     then Error (oauth_error "invalid_grant" "User account is not active")
@@ -835,6 +847,7 @@ open struct
         req.scope
 
   let handle_refresh_row
+      ?origin
       cfg
       db
       ~(client : Store.client_row)
@@ -851,7 +864,7 @@ open struct
       Token_error (oauth_error "invalid_grant" "Refresh token reuse detected") )
     else
       let@ grants, offline_access =
-        match check_refresh_state cfg row ~req ~now with
+        match check_refresh_state ?origin cfg row ~req ~now with
         | Ok pair -> Ok pair
         | Error err -> Error (Token_error err)
       in
@@ -876,6 +889,7 @@ open struct
 
   let exchange_refresh_token
       ?with_tx
+      ?origin
       provider
       ~(client : Store.client_row)
       ~(req : exchange_token_request)
@@ -899,7 +913,14 @@ open struct
                 Token_error
                   (oauth_error "invalid_grant" "Invalid refresh token")
             | Some row ->
-                handle_refresh_row provider.config db ~client ~req ~now row )
+                handle_refresh_row
+                  ?origin
+                  provider.config
+                  db
+                  ~client
+                  ~req
+                  ~now
+                  row )
 
   let approve_pending_authorization
       cfg
@@ -1268,9 +1289,11 @@ let config (provider : t) = provider.config
 
 let ensure_schema ?with_tx provider = ensure_schema_internal ?with_tx provider
 
-let canonical_resource provider = canonical_resource_of_cfg provider.config
+let canonical_resource ?origin provider =
+  canonical_resource_of_cfg ?origin provider.config
 
-let matches_resource provider raw = matches_resource_of_cfg provider.config raw
+let matches_resource ?origin provider raw =
+  matches_resource_of_cfg ?origin provider.config raw
 
 let register_client
     ?with_tx
@@ -1299,6 +1322,7 @@ let register_client_json ?with_tx ?(client_ip = "direct") provider raw_body :
 let prepare_authorization
     ?with_db
     ?with_tx
+    ?origin
     provider
     (req : prepare_authorization_request) : prepare_authorization_result =
   let cfg = provider.config in
@@ -1342,7 +1366,7 @@ let prepare_authorization
               "redirect_uri is not registered for this client" ) )
   in
   let@ requested_offline_access =
-    match validate_authorize_params cfg req with
+    match validate_authorize_params ?origin cfg req with
     | Ok offline_access -> Ok offline_access
     | Error (code, description) ->
         Error
@@ -1364,7 +1388,7 @@ let prepare_authorization
     ; redirect_uri
     ; code_challenge= String.trim req.code_challenge
     ; state= req.state
-    ; resource= canonical_resource_of_cfg cfg
+    ; resource= canonical_resource_of_cfg ?origin cfg
     ; available_grants
     ; offline_access
     ; issue_refresh_token
@@ -1424,8 +1448,12 @@ let decide_authorization ?with_tx provider (req : decide_authorization_request)
                 ~req
                 ~now )
 
-let exchange_token ?with_db ?with_tx provider (req : exchange_token_request) :
-    exchange_token_result =
+let exchange_token
+    ?with_db
+    ?with_tx
+    ?origin
+    provider
+    (req : exchange_token_request) : exchange_token_result =
   let now = provider.config.now_s () in
   let client_id = String.trim req.client_id in
   match resolve_client ?with_db ?with_tx provider ~client_id ~now with
@@ -1441,14 +1469,20 @@ let exchange_token ?with_db ?with_tx provider (req : exchange_token_request) :
     | Ok () -> (
       match String.trim req.grant_type with
       | "authorization_code" ->
-          exchange_authorization_code ?with_tx provider ~client ~req ~now
+          exchange_authorization_code
+            ?with_tx
+            ?origin
+            provider
+            ~client
+            ~req
+            ~now
       | "refresh_token" ->
-          exchange_refresh_token ?with_tx provider ~client ~req ~now
+          exchange_refresh_token ?with_tx ?origin provider ~client ~req ~now
       | _ ->
           Token_error
             (oauth_error "unsupported_grant_type" "Unsupported grant_type") ) )
 
-let verify_access_token ?with_db ?with_tx provider secret :
+let verify_access_token ?with_db ?with_tx ?origin provider secret :
     verified_token option =
   let cfg = provider.config in
   if
@@ -1457,7 +1491,7 @@ let verify_access_token ?with_db ?with_tx provider secret :
   then None
   else
     let now = cfg.now_s () in
-    let resource = canonical_resource_of_cfg cfg in
+    let resource = canonical_resource_of_cfg ?origin cfg in
     let found =
       run_read ?with_db ?with_tx provider (fun db ->
           Oauth_provider_store.find_valid_access_token
@@ -1518,11 +1552,7 @@ let reset_all ?with_tx ?(keep_user_ids = []) provider =
 let protected_resource_metadata ?origin provider : Yojson.Safe.t =
   let cfg = provider.config in
   let resolved_origin = resolve_origin ?origin cfg in
-  let resource =
-    Oauth_provider_uri.canonical_resource
-      ~origin:resolved_origin
-      ~resource_path:cfg.resource_path
-  in
+  let resource = canonical_resource_of_cfg ?origin cfg in
   let scopes = effective_supported_scopes cfg in
   let base =
     [ ("resource", `String resource)

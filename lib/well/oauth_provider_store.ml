@@ -151,7 +151,8 @@ open struct
         created_at INTEGER NOT NULL,
         last_used_at INTEGER,
         revoked_at INTEGER,
-        scope_ids TEXT
+        scope_ids TEXT,
+        refresh_expires_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS oauth_connections_owner_idx
         ON oauth_connections (owner_id, id DESC);
@@ -214,8 +215,14 @@ open struct
       (String.lowercase_ascii msg)
 
   let retry_backoff_sleep attempt =
-    let delay_ms = min 50 (2 lsl min attempt 5) in
-    Unix.sleepf (float_of_int delay_ms /. 1000.0)
+    let delay_s = float_of_int (min 50 (2 lsl min attempt 5)) /. 1000.0 in
+    try Env.sleep delay_s with
+    | Eio.Cancel.Cancelled _ as exn -> raise exn
+    | Failure _
+     |Effect.Unhandled _ -> (
+      try Eio_unix.sleep delay_s with
+      | Eio.Cancel.Cancelled _ as exn -> raise exn
+      | Effect.Unhandled _ -> Unix.sleepf delay_s )
 
   let exec_with_busy_retry db sql =
     let max_attempts = 40 in
@@ -346,6 +353,43 @@ open struct
     ; metadata_hash= optional_text stmt 9
     ; created_at= Sqlite3.column_int stmt 10
     ; expires_at= optional_int stmt 11 }
+
+  let prune_expired_refresh_families db ~cutoff =
+    let stale_ids =
+      with_statement
+        db
+        "SELECT id FROM oauth_connections WHERE refresh_expires_at IS NOT NULL \
+         AND refresh_expires_at < ? LIMIT 64"
+        [Sqlite3.Data.INT (Int64.of_int cutoff)]
+        (fun stmt ->
+          let rec collect acc =
+            match Sqlite3.step stmt with
+            | Sqlite3.Rc.ROW -> collect (Sqlite3.column_int stmt 0 :: acc)
+            | Sqlite3.Rc.DONE -> List.rev acc
+            | _ -> failwith "OAuth refresh prune lookup failed"
+          in
+          collect [] )
+    in
+    match stale_ids with
+    | [] -> ()
+    | ids ->
+        let placeholders = sql_in (List.length ids) in
+        let params =
+          List.map (fun id -> Sqlite3.Data.INT (Int64.of_int id)) ids
+        in
+        exec
+          db
+          (Printf.sprintf
+             "DELETE FROM oauth_refresh_tokens WHERE connection_id IN (%s)"
+             placeholders )
+          params ;
+        exec
+          db
+          (Printf.sprintf
+             "UPDATE oauth_connections SET refresh_expires_at = NULL WHERE id \
+              IN (%s)"
+             placeholders )
+          params
 end
 
 let with_savepoint db f =
@@ -402,7 +446,26 @@ let ensure_schema_on_db db =
         exec_sql
           db
           (Printf.sprintf "ALTER TABLE %s ADD COLUMN scope_ids TEXT" table) )
-    ["oauth_authorization_codes"; "oauth_connections"]
+    ["oauth_authorization_codes"; "oauth_connections"] ;
+  if not (has_column db ~table:"oauth_connections" ~column:"refresh_expires_at")
+  then (
+    exec_sql
+      db
+      "ALTER TABLE oauth_connections ADD COLUMN refresh_expires_at INTEGER" ;
+    exec_sql
+      db
+      "UPDATE oauth_connections SET refresh_expires_at = CASE WHEN revoked_at \
+       IS NOT NULL THEN (SELECT CASE WHEN MAX(r.expires_at) IS NULL THEN NULL \
+       WHEN oauth_connections.revoked_at < MAX(r.expires_at) THEN \
+       oauth_connections.revoked_at ELSE MAX(r.expires_at) END FROM \
+       oauth_refresh_tokens r WHERE r.connection_id = oauth_connections.id) \
+       ELSE (SELECT MAX(r.expires_at) FROM oauth_refresh_tokens r WHERE \
+       r.connection_id = oauth_connections.id) END" ) ;
+  exec_sql
+    db
+    "CREATE INDEX IF NOT EXISTS oauth_connections_refresh_prune_idx ON \
+     oauth_connections (refresh_expires_at) WHERE refresh_expires_at IS NOT \
+     NULL"
 
 let upsert_client db ~now (row : client_row) =
   if row.kind = "cimd"
@@ -608,8 +671,8 @@ let create_connection
   exec
     db
     "INSERT INTO oauth_connections \
-     (owner_id,client_id,client_name,resource,grants,offline_access,created_at,last_used_at,revoked_at,scope_ids) \
-     VALUES (?,?,?,?,?,?,?,NULL,NULL,?)"
+     (owner_id,client_id,client_name,resource,grants,offline_access,created_at,last_used_at,revoked_at,scope_ids,refresh_expires_at) \
+     VALUES (?,?,?,?,?,?,?,NULL,NULL,?,NULL)"
     Sqlite3.Data.
       [ INT (Int64.of_int owner_id)
       ; TEXT client_id
@@ -651,18 +714,26 @@ let insert_refresh_token db ~connection_id ~token_hash ~now ~expires_at =
       ; INT (Int64.of_int expires_at) ] ;
   exec
     db
-    "DELETE FROM oauth_refresh_tokens WHERE expires_at < ? AND NOT EXISTS \
-     (SELECT 1 FROM oauth_refresh_tokens active JOIN oauth_connections c ON \
-     c.id = active.connection_id WHERE active.connection_id = \
-     oauth_refresh_tokens.connection_id AND c.revoked_at IS NULL AND \
-     active.revoked_at IS NULL AND active.expires_at > ?)"
-    Sqlite3.Data.[INT (Int64.of_int (now - 86400)); INT (Int64.of_int now)]
+    "UPDATE oauth_connections SET refresh_expires_at = CASE WHEN \
+     refresh_expires_at IS NULL OR refresh_expires_at < ? THEN ? ELSE \
+     refresh_expires_at END WHERE id = ?"
+    Sqlite3.Data.
+      [ INT (Int64.of_int expires_at)
+      ; INT (Int64.of_int expires_at)
+      ; INT (Int64.of_int connection_id) ] ;
+  prune_expired_refresh_families db ~cutoff:(now - 86400)
 
 let revoke_connection_by_id db ~connection_id ~now =
   exec
     db
-    "UPDATE oauth_connections SET revoked_at=COALESCE(revoked_at,?) WHERE id=?"
-    Sqlite3.Data.[INT (Int64.of_int now); INT (Int64.of_int connection_id)] ;
+    "UPDATE oauth_connections SET revoked_at=COALESCE(revoked_at,?), \
+     refresh_expires_at=CASE WHEN refresh_expires_at IS NOT NULL AND \
+     refresh_expires_at > ? THEN ? ELSE refresh_expires_at END WHERE id=?"
+    Sqlite3.Data.
+      [ INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
+      ; INT (Int64.of_int connection_id) ] ;
   exec
     db
     "UPDATE oauth_refresh_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE \
@@ -672,10 +743,14 @@ let revoke_connection_by_id db ~connection_id ~now =
 let revoke_connection_for_owner db ~connection_id ~owner_id ~now =
   exec
     db
-    "UPDATE oauth_connections SET revoked_at=COALESCE(revoked_at,?) WHERE id=? \
-     AND owner_id=?"
+    "UPDATE oauth_connections SET revoked_at=COALESCE(revoked_at,?), \
+     refresh_expires_at=CASE WHEN refresh_expires_at IS NOT NULL AND \
+     refresh_expires_at > ? THEN ? ELSE refresh_expires_at END WHERE id=? AND \
+     owner_id=?"
     Sqlite3.Data.
       [ INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
       ; INT (Int64.of_int connection_id)
       ; INT (Int64.of_int owner_id) ] ;
   let changed = Sqlite3.changes db > 0 in
@@ -707,9 +782,14 @@ let revoke_user_connections db ~owner_id ~now =
     Sqlite3.Data.[INT (Int64.of_int now); INT (Int64.of_int owner_id)] ;
   exec
     db
-    "UPDATE oauth_connections SET revoked_at=? WHERE owner_id=? AND revoked_at \
-     IS NULL"
-    Sqlite3.Data.[INT (Int64.of_int now); INT (Int64.of_int owner_id)] ;
+    "UPDATE oauth_connections SET revoked_at=?, refresh_expires_at=CASE WHEN \
+     refresh_expires_at IS NOT NULL AND refresh_expires_at > ? THEN ? ELSE \
+     refresh_expires_at END WHERE owner_id=? AND revoked_at IS NULL"
+    Sqlite3.Data.
+      [ INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
+      ; INT (Int64.of_int now)
+      ; INT (Int64.of_int owner_id) ] ;
   Sqlite3.changes db
 
 let list_connections db ~owner_id =

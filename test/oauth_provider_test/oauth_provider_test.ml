@@ -2255,6 +2255,612 @@ let test_with_tx_uncommitted_read_consistency () =
             "default connection cannot see uncommitted token"
             (OAuth.verify_access_token provider issued.access_token = None) ) )
 
+let query_int db sql params =
+  let stmt = Sqlite3.prepare db sql in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+      List.iteri (fun i v -> ignore (Sqlite3.bind stmt (i + 1) v)) params ;
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Sqlite3.column_int stmt 0
+      | _ -> failwith ("expected row for query: " ^ sql) )
+
+let query_opt_int db sql params =
+  let stmt = Sqlite3.prepare db sql in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+    (fun () ->
+      List.iteri (fun i v -> ignore (Sqlite3.bind stmt (i + 1) v)) params ;
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> (
+        match Sqlite3.column stmt 0 with
+        | Sqlite3.Data.NULL -> None
+        | _ -> Some (Sqlite3.column_int stmt 0) )
+      | _ -> failwith ("expected row for query: " ^ sql) )
+
+let test_refresh_rejected_when_connection_offline_access_false () =
+  let clock = ref 1_700_000_000 in
+  let db, _, provider = make_test_provider ~clock () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+      let redirect_uri = "https://offline-guard.example.com/cb" in
+      let client = register_public_client provider ~redirect_uri () in
+      let verifier = "offline-guard-verifier-0123456789abcdefghijklmnopqr" in
+      let _, issued =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri
+          ~user_id:1
+          ~session_id:"s-off-guard"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let rt = Option.get issued.refresh_token in
+      check
+        "force offline_access=0 on connection with stored refresh token"
+        ( Sqlite3.exec db "UPDATE oauth_connections SET offline_access = 0"
+        = Sqlite3.Rc.OK ) ;
+      ( match
+          OAuth.exchange_token
+            provider
+            { grant_type= "refresh_token"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= None
+            ; redirect_uri= None
+            ; code_verifier= None
+            ; refresh_token= Some rt
+            ; scope= None
+            ; resource= None }
+        with
+      | OAuth.Token_error err ->
+          check
+            "refresh exchange rejected with invalid_grant when offline_access \
+             is false"
+            (err.code = "invalid_grant")
+      | _ ->
+          check "refresh exchange with offline_access=false should fail" false
+      ) ;
+      check
+        "stored refresh token was not rotated when offline_access is false"
+        ( query_int
+            db
+            "SELECT COUNT(*) FROM oauth_refresh_tokens WHERE rotated_at IS NOT \
+             NULL"
+            []
+        = 0 ) ;
+      check
+        "no replacement refresh token inserted when offline_access is false"
+        (query_int db "SELECT COUNT(*) FROM oauth_refresh_tokens" [] = 1) )
+
+let test_origin_consistency_discovery_and_validation () =
+  let clock = ref 1_700_000_000 in
+  let db, with_db = make_mem_db () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+      let cfg =
+        OAuth.make_config
+          ~public_base_url:(fun () -> "")
+          ~resource_path:"/mcp"
+          ~resource_name:"Dev MCP"
+          ~supported_scopes:["mcp:read"; "offline_access"]
+          ~is_user_active:(fun ~user_id:_ -> true)
+          ~now_s:(fun () -> !clock)
+          ~with_db
+          ()
+      in
+      let provider = OAuth.create cfg in
+      let dev_origin = "https://dev.example.com" in
+      let res =
+        match OAuth.protected_resource_metadata ~origin:dev_origin provider with
+        | `Assoc pairs -> (
+          match List.assoc_opt "resource" pairs with
+          | Some (`String s) -> s
+          | _ -> failwith "expected resource string in PRM" )
+        | _ -> failwith "expected JSON object from PRM"
+      in
+      check
+        "PRM resource resolves from ~origin when public_base_url is blank"
+        (res = "https://dev.example.com/mcp") ;
+      check
+        "canonical_resource ~origin matches PRM resource"
+        (OAuth.canonical_resource ~origin:dev_origin provider = res) ;
+      check
+        "matches_resource ~origin accepts PRM resource"
+        (OAuth.matches_resource ~origin:dev_origin provider res) ;
+      check
+        "matches_resource ~origin rejects different origin"
+        (not
+           (OAuth.matches_resource
+              ~origin:dev_origin
+              provider
+              "https://other.example.com/mcp" ) ) ;
+      let redirect_uri = "https://client.example.com/cb" in
+      let client = register_public_client provider ~redirect_uri () in
+      let verifier = "origin-dev-verifier-0123456789abcdefghijklmnopqrstuv" in
+      let challenge = OAuth.s256_challenge verifier in
+      let prompt =
+        match
+          OAuth.prepare_authorization
+            ~origin:dev_origin
+            provider
+            { user_id= 1
+            ; session_id= "s-dev"
+            ; client_id= client.client_id
+            ; redirect_uri
+            ; response_type= "code"
+            ; scope= "mcp:read offline_access"
+            ; state= "st-dev"
+            ; code_challenge= challenge
+            ; code_challenge_method= "S256"
+            ; resource= res }
+        with
+        | OAuth.Prompt p -> p
+        | _ -> failwith "expected prompt for ~origin with blank public_base_url"
+      in
+      let redirect_url =
+        match
+          OAuth.decide_authorization
+            provider
+            { user_id= 1
+            ; session_id= "s-dev"
+            ; consent_id= prompt.consent_id
+            ; approve= true
+            ; grants= ["mcp:read"]
+            ; scope_ids= None }
+        with
+        | OAuth.Redirect u -> u
+        | _ -> failwith "expected redirect url"
+      in
+      let code = Option.get (extract_query_param redirect_url "code") in
+      ( match
+          OAuth.exchange_token
+            ~origin:"https://other.example.com"
+            provider
+            { grant_type= "authorization_code"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= Some code
+            ; redirect_uri= Some redirect_uri
+            ; code_verifier= Some verifier
+            ; refresh_token= None
+            ; scope= None
+            ; resource= Some res }
+        with
+      | OAuth.Token_error err ->
+          check
+            "exchange_token rejects mismatched ~origin with invalid_target"
+            (err.code = "invalid_target")
+      | _ -> check "exchange_token mismatched ~origin should fail" false ) ;
+      let tok1 =
+        match
+          OAuth.exchange_token
+            ~origin:dev_origin
+            provider
+            { grant_type= "authorization_code"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= Some code
+            ; redirect_uri= Some redirect_uri
+            ; code_verifier= Some verifier
+            ; refresh_token= None
+            ; scope= None
+            ; resource= Some res }
+        with
+        | OAuth.Issued tok -> tok
+        | _ -> failwith "expected issued token for matching ~origin"
+      in
+      check
+        "verify_access_token rejects wrong ~origin"
+        ( OAuth.verify_access_token
+            ~origin:"https://other.example.com"
+            provider
+            tok1.access_token
+        = None ) ;
+      check
+        "verify_access_token accepts matching ~origin"
+        (Option.is_some
+           (OAuth.verify_access_token
+              ~origin:dev_origin
+              provider
+              tok1.access_token ) ) ;
+      let tok2 =
+        match
+          OAuth.exchange_token
+            ~origin:dev_origin
+            provider
+            { grant_type= "refresh_token"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= None
+            ; redirect_uri= None
+            ; code_verifier= None
+            ; refresh_token= tok1.refresh_token
+            ; scope= None
+            ; resource= Some res }
+        with
+        | OAuth.Issued tok -> tok
+        | _ -> failwith "expected refreshed token for matching ~origin"
+      in
+      check
+        "refreshed access token verifies with matching ~origin"
+        (Option.is_some
+           (OAuth.verify_access_token
+              ~origin:dev_origin
+              provider
+              tok2.access_token ) ) ) ;
+  let db2, _, configured_provider = make_test_provider () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db2))
+    (fun () ->
+      let spoofed = "https://spoofed.example.com" in
+      check
+        "configured public_base_url wins over ~origin in canonical_resource"
+        ( OAuth.canonical_resource ~origin:spoofed configured_provider
+        = "https://app.example.com/mcp" ) ;
+      check
+        "configured public_base_url wins over ~origin in matches_resource"
+        (not
+           (OAuth.matches_resource
+              ~origin:spoofed
+              configured_provider
+              "https://spoofed.example.com/mcp" ) ) )
+
+let test_eio_cooperative_busy_retry () =
+  with_temp_sqlite_path (fun path ->
+      let db1, with_db1 = open_wal_db path in
+      let db2, with_db2 = open_wal_db path in
+      Fun.protect
+        ~finally:(fun () ->
+          ignore (Sqlite3.exec db1 "ROLLBACK") ;
+          ignore (Sqlite3.db_close db1) ;
+          ignore (Sqlite3.db_close db2) )
+        (fun () ->
+          Eio_main.run (fun env ->
+              Well.Env.set env ;
+              let clock = ref 1_700_000_000 in
+              let _, _, provider1 =
+                make_test_provider ~clock ~db_opt:(Some (db1, with_db1)) ()
+              in
+              let _, _, provider2 =
+                make_test_provider ~clock ~db_opt:(Some (db2, with_db2)) ()
+              in
+              OAuth.ensure_schema provider1 ;
+              OAuth.ensure_schema provider2 ;
+              let redirect_uri = "https://eio-busy.example.com/cb" in
+              let client = register_public_client provider1 ~redirect_uri () in
+              let verifier =
+                "eio-busy-verifier-0123456789abcdefghijklmnopqrstuv"
+              in
+              let challenge = OAuth.s256_challenge verifier in
+              let prompt =
+                match
+                  OAuth.prepare_authorization
+                    provider1
+                    { user_id= 1
+                    ; session_id= "s-eio-busy"
+                    ; client_id= client.client_id
+                    ; redirect_uri
+                    ; response_type= "code"
+                    ; scope= "mcp:read offline_access"
+                    ; state= "st-eio"
+                    ; code_challenge= challenge
+                    ; code_challenge_method= "S256"
+                    ; resource= "https://app.example.com/mcp" }
+                with
+                | OAuth.Prompt p -> p
+                | _ -> failwith "expected prompt"
+              in
+              let url =
+                match
+                  OAuth.decide_authorization
+                    provider1
+                    { user_id= 1
+                    ; session_id= "s-eio-busy"
+                    ; consent_id= prompt.consent_id
+                    ; approve= true
+                    ; grants= ["mcp:read"]
+                    ; scope_ids= None }
+                with
+                | OAuth.Redirect u -> u
+                | _ -> failwith "expected redirect"
+              in
+              let code = Option.get (extract_query_param url "code") in
+              check
+                "hold write lock on db1 in same Eio domain"
+                (Sqlite3.exec db1 "BEGIN IMMEDIATE" = Sqlite3.Rc.OK) ;
+              let sibling_ticks = ref 0 in
+              let ticks_before_release = ref 0 in
+              let exchange_res = ref None in
+              Eio.Fiber.both
+                (fun () ->
+                  let res =
+                    OAuth.exchange_token
+                      provider2
+                      { grant_type= "authorization_code"
+                      ; client_id= client.client_id
+                      ; client_secret= None
+                      ; auth_method= "none"
+                      ; code= Some code
+                      ; redirect_uri= Some redirect_uri
+                      ; code_verifier= Some verifier
+                      ; refresh_token= None
+                      ; scope= None
+                      ; resource= Some "https://app.example.com/mcp" }
+                  in
+                  exchange_res := Some res )
+                (fun () ->
+                  for _ = 1 to 4 do
+                    Well.Env.sleep 0.005 ;
+                    incr sibling_ticks
+                  done ;
+                  ticks_before_release := !sibling_ticks ;
+                  check
+                    "sibling fiber commits db1 to release write lock"
+                    (Sqlite3.exec db1 "COMMIT" = Sqlite3.Rc.OK) ) ;
+              check
+                "sibling Eio fiber made progress during SQLITE_BUSY backoff"
+                (!ticks_before_release = 4) ;
+              check
+                "exchange_token succeeded cooperatively after sibling released \
+                 lock"
+                ( match !exchange_res with
+                | Some (OAuth.Issued _) -> true
+                | _ -> false ) ) ) )
+
+let test_refresh_pruning_indexed_and_legacy_migration () =
+  let clock = ref 1_700_000_000 in
+  let db, _, provider = make_test_provider ~clock () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () ->
+      OAuth.ensure_schema provider ;
+      let plan_lines =
+        let stmt =
+          Sqlite3.prepare
+            db
+            "EXPLAIN QUERY PLAN SELECT id FROM oauth_connections WHERE \
+             refresh_expires_at IS NOT NULL AND refresh_expires_at < ? LIMIT \
+             64"
+        in
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+          (fun () ->
+            ignore (Sqlite3.bind stmt 1 (Sqlite3.Data.INT 1_700_000_000L)) ;
+            let rec collect acc =
+              match Sqlite3.step stmt with
+              | Sqlite3.Rc.ROW -> collect (Sqlite3.column_text stmt 3 :: acc)
+              | _ -> List.rev acc
+            in
+            collect [] )
+      in
+      let plan = String.concat "\n" plan_lines in
+      let has_sub ~needle s =
+        let nlen = String.length needle in
+        let slen = String.length s in
+        let rec loop i =
+          if i + nlen > slen
+          then false
+          else if String.sub s i nlen = needle
+          then true
+          else loop (i + 1)
+        in
+        loop 0
+      in
+      check
+        "refresh prune query uses oauth_connections_refresh_prune_idx"
+        (has_sub ~needle:"oauth_connections_refresh_prune_idx" plan) ;
+      let redirect_uri = "https://prune.example.com/cb" in
+      let client = register_public_client provider ~redirect_uri () in
+      let verifier = "prune-test-verifier-0123456789abcdefghijklmnopqrstuv" in
+      let _, active_tok1 =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri
+          ~user_id:1
+          ~session_id:"s-active"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let _, expired_tok =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri
+          ~user_id:1
+          ~session_id:"s-expired"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let _, revoked_tok =
+        complete_auth_code_flow
+          provider
+          ~client_id:client.client_id
+          ~redirect_uri
+          ~user_id:2
+          ~session_id:"s-revoked"
+          ~verifier
+          ~grants:["mcp:read"]
+          ~scope_ids:None
+          ()
+      in
+      let revoked_conn_id =
+        (List.hd (OAuth.list_connections provider ~user_id:2)).id
+      in
+      ignore expired_tok ;
+      ignore revoked_tok ;
+      check
+        "revoke user 2 connection"
+        (OAuth.revoke_connection
+           provider
+           ~user_id:2
+           ~connection_id:revoked_conn_id ) ;
+      let active_first_rt = Option.get active_tok1.refresh_token in
+      let current_rt = ref active_first_rt in
+      for _ = 1 to 6 do
+        clock := !clock + (10 * 86400) ;
+        match
+          OAuth.exchange_token
+            provider
+            { grant_type= "refresh_token"
+            ; client_id= client.client_id
+            ; client_secret= None
+            ; auth_method= "none"
+            ; code= None
+            ; redirect_uri= None
+            ; code_verifier= None
+            ; refresh_token= Some !current_rt
+            ; scope= None
+            ; resource= None }
+        with
+        | OAuth.Issued tok -> current_rt := Option.get tok.refresh_token
+        | _ -> failwith "expected active family rotation to succeed"
+      done ;
+      let u1_conns = OAuth.list_connections provider ~user_id:1 in
+      let active_conn_id, expired_conn_id =
+        match u1_conns with
+        | [c_expired; c_active] -> (c_active.id, c_expired.id)
+        | _ -> failwith "expected 2 user 1 connections"
+      in
+      check
+        "active family keeps all 7 refresh token rows (initial + 6 rotations)"
+        ( query_int
+            db
+            "SELECT COUNT(*) FROM oauth_refresh_tokens WHERE connection_id = ?"
+            [Sqlite3.Data.INT (Int64.of_int active_conn_id)]
+        = 7 ) ;
+      check
+        "expired family refresh tokens pruned after grace window"
+        ( query_int
+            db
+            "SELECT COUNT(*) FROM oauth_refresh_tokens WHERE connection_id = ?"
+            [Sqlite3.Data.INT (Int64.of_int expired_conn_id)]
+        = 0 ) ;
+      check
+        "expired family refresh_expires_at cleared to NULL after pruning"
+        ( query_opt_int
+            db
+            "SELECT refresh_expires_at FROM oauth_connections WHERE id = ?"
+            [Sqlite3.Data.INT (Int64.of_int expired_conn_id)]
+        = None ) ;
+      check
+        "revoked family refresh tokens pruned after grace window"
+        ( query_int
+            db
+            "SELECT COUNT(*) FROM oauth_refresh_tokens WHERE connection_id = ?"
+            [Sqlite3.Data.INT (Int64.of_int revoked_conn_id)]
+        = 0 ) ;
+      check
+        "revoked family refresh_expires_at cleared to NULL after pruning"
+        ( query_opt_int
+            db
+            "SELECT refresh_expires_at FROM oauth_connections WHERE id = ?"
+            [Sqlite3.Data.INT (Int64.of_int revoked_conn_id)]
+        = None ) ;
+      match
+        OAuth.exchange_token
+          provider
+          { grant_type= "refresh_token"
+          ; client_id= client.client_id
+          ; client_secret= None
+          ; auth_method= "none"
+          ; code= None
+          ; redirect_uri= None
+          ; code_verifier= None
+          ; refresh_token= Some active_first_rt
+          ; scope= None
+          ; resource= None }
+      with
+      | OAuth.Token_error err ->
+          check
+            "replaying oldest rotated token of active family still triggers \
+             reuse revocation"
+            (err.code = "invalid_grant")
+      | _ -> check "replaying oldest rotated token should fail" false ) ;
+  let db_mig, with_db_mig = make_mem_db () in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db_mig))
+    (fun () ->
+      let legacy_sql =
+        {|CREATE TABLE oauth_connections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            client_id TEXT NOT NULL,
+            client_name TEXT NOT NULL,
+            resource TEXT NOT NULL,
+            grants TEXT NOT NULL,
+            offline_access INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER,
+            revoked_at INTEGER
+          );
+          CREATE TABLE oauth_refresh_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection_id INTEGER NOT NULL,
+            token_hash TEXT UNIQUE NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            rotated_at INTEGER,
+            revoked_at INTEGER
+          );
+          INSERT INTO oauth_connections
+            (id,owner_id,client_id,client_name,resource,grants,offline_access,created_at,last_used_at,revoked_at)
+          VALUES
+            (10,1,'c1','Active','https://app.example.com/mcp','["mcp:read"]',1,1000,NULL,NULL),
+            (11,1,'c1','Revoked','https://app.example.com/mcp','["mcp:read"]',1,1000,NULL,1500),
+            (12,1,'c1','NoRefresh','https://app.example.com/mcp','["mcp:read"]',0,1000,NULL,NULL);
+          INSERT INTO oauth_refresh_tokens
+            (connection_id,token_hash,created_at,expires_at,rotated_at,revoked_at)
+          VALUES
+            (10,'h1',1000,2000,1500,NULL),
+            (10,'h2',1500,5000,NULL,NULL),
+            (11,'h3',1000,5000,NULL,1500);|}
+      in
+      check
+        "legacy tables with refresh rows created"
+        (Sqlite3.exec db_mig legacy_sql = Sqlite3.Rc.OK) ;
+      let _, _, mig_provider =
+        make_test_provider ~db_opt:(Some (db_mig, with_db_mig)) ()
+      in
+      OAuth.ensure_schema mig_provider ;
+      OAuth.ensure_schema mig_provider ;
+      check
+        "legacy migration backfills active connection refresh_expires_at to max"
+        ( query_opt_int
+            db_mig
+            "SELECT refresh_expires_at FROM oauth_connections WHERE id = 10"
+            []
+        = Some 5000 ) ;
+      check
+        "legacy migration backfills revoked connection refresh_expires_at to \
+         min(revoked_at, max_expires_at)"
+        ( query_opt_int
+            db_mig
+            "SELECT refresh_expires_at FROM oauth_connections WHERE id = 11"
+            []
+        = Some 1500 ) ;
+      check
+        "legacy migration leaves no-refresh connection refresh_expires_at NULL"
+        ( query_opt_int
+            db_mig
+            "SELECT refresh_expires_at FROM oauth_connections WHERE id = 12"
+            []
+        = None ) )
+
 let () =
   Random.self_init () ;
   test_dcr_and_rate_limit () ;
@@ -2262,12 +2868,16 @@ let () =
   test_ssrf_ip_is_public () ;
   test_pkce_consent_grants_scopes_and_code_replay () ;
   test_refresh_token_grant_types_matrix () ;
+  test_refresh_rejected_when_connection_offline_access_false () ;
   test_refresh_rotation_reuse_and_confidential_client () ;
   test_refresh_replay_history_preserved_while_active () ;
+  test_refresh_pruning_indexed_and_legacy_migration () ;
   test_inactive_user_and_connection_management () ;
   test_metadata_and_www_authenticate () ;
+  test_origin_consistency_discovery_and_validation () ;
   test_scope_ids_migration_and_transactional_reset () ;
   test_concurrent_wal_token_exchange () ;
+  test_eio_cooperative_busy_retry () ;
   test_with_tx_uncommitted_read_consistency () ;
   Printf.printf
     "\nOAuth 2.1 Provider tests: %d passed, %d failed\n%!"
