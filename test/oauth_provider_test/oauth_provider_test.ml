@@ -2535,7 +2535,6 @@ let test_eio_cooperative_busy_retry () =
                 make_test_provider ~clock ~db_opt:(Some (db2, with_db2)) ()
               in
               OAuth.ensure_schema provider1 ;
-              OAuth.ensure_schema provider2 ;
               let redirect_uri = "https://eio-busy.example.com/cb" in
               let client = register_public_client provider1 ~redirect_uri () in
               let verifier =
@@ -2581,32 +2580,41 @@ let test_eio_cooperative_busy_retry () =
               let sibling_ticks = ref 0 in
               let ticks_before_release = ref 0 in
               let exchange_res = ref None in
-              Eio.Fiber.both
-                (fun () ->
-                  let res =
-                    OAuth.exchange_token
-                      provider2
-                      { grant_type= "authorization_code"
-                      ; client_id= client.client_id
-                      ; client_secret= None
-                      ; auth_method= "none"
-                      ; code= Some code
-                      ; redirect_uri= Some redirect_uri
-                      ; code_verifier= Some verifier
-                      ; refresh_token= None
-                      ; scope= None
-                      ; resource= Some "https://app.example.com/mcp" }
-                  in
-                  exchange_res := Some res )
-                (fun () ->
-                  for _ = 1 to 4 do
-                    Well.Env.sleep 0.005 ;
-                    incr sibling_ticks
-                  done ;
-                  ticks_before_release := !sibling_ticks ;
-                  check
-                    "sibling fiber commits db1 to release write lock"
-                    (Sqlite3.exec db1 "COMMIT" = Sqlite3.Rc.OK) ) ;
+              let cold_list_ok = ref false in
+              Eio.Fiber.all
+                [ (fun () ->
+                    let res =
+                      OAuth.exchange_token
+                        provider2
+                        { grant_type= "authorization_code"
+                        ; client_id= client.client_id
+                        ; client_secret= None
+                        ; auth_method= "none"
+                        ; code= Some code
+                        ; redirect_uri= Some redirect_uri
+                        ; code_verifier= Some verifier
+                        ; refresh_token= None
+                        ; scope= None
+                        ; resource= Some "https://app.example.com/mcp" }
+                    in
+                    exchange_res := Some res )
+                ; (fun () ->
+                    Well.Env.sleep 0.002 ;
+                    ignore (OAuth.list_connections provider2 ~user_id:1) ;
+                    cold_list_ok := true )
+                ; (fun () ->
+                    for _ = 1 to 4 do
+                      Well.Env.sleep 0.005 ;
+                      incr sibling_ticks
+                    done ;
+                    ticks_before_release := !sibling_ticks ;
+                    check
+                      "sibling fiber commits db1 to release write lock"
+                      (Sqlite3.exec db1 "COMMIT" = Sqlite3.Rc.OK) ) ] ;
+              check
+                "cold second fiber on same provider succeeds without Mutex \
+                 deadlock"
+                !cold_list_ok ;
               check
                 "sibling Eio fiber made progress during SQLITE_BUSY backoff"
                 (!ticks_before_release = 4) ;

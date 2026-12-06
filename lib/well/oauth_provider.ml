@@ -33,7 +33,6 @@ type config =
 type t =
   { config: config
   ; schema_ready: bool Atomic.t
-  ; schema_mu: Mutex.t
   ; dcr_rate_mu: Mutex.t
   ; dcr_rate_table: (string, int list) Hashtbl.t
   ; dcr_rate_ops: int ref }
@@ -251,12 +250,9 @@ open struct
     | Some tx -> tx.run Store.ensure_schema_on_db
     | None ->
         if not (Atomic.get provider.schema_ready)
-        then
-          Mutex.protect provider.schema_mu (fun () ->
-              if not (Atomic.get provider.schema_ready)
-              then (
-                provider.config.with_tx.run Store.ensure_schema_on_db ;
-                Atomic.set provider.schema_ready true ) )
+        then (
+          provider.config.with_tx.run Store.ensure_schema_on_db ;
+          Atomic.set provider.schema_ready true )
 
   let run_read ?with_db ?with_tx provider f =
     ensure_schema_internal ?with_tx provider ;
@@ -1280,7 +1276,6 @@ let make_config
 let create (config : config) : t =
   { config
   ; schema_ready= Atomic.make false
-  ; schema_mu= Mutex.create ()
   ; dcr_rate_mu= Mutex.create ()
   ; dcr_rate_table= Hashtbl.create 64
   ; dcr_rate_ops= ref 0 }
@@ -1552,7 +1547,11 @@ let reset_all ?with_tx ?(keep_user_ids = []) provider =
 let protected_resource_metadata ?origin provider : Yojson.Safe.t =
   let cfg = provider.config in
   let resolved_origin = resolve_origin ?origin cfg in
-  let resource = canonical_resource_of_cfg ?origin cfg in
+  let resource =
+    Uri.canonical_resource
+      ~origin:resolved_origin
+      ~resource_path:cfg.resource_path
+  in
   let scopes = effective_supported_scopes cfg in
   let base =
     [ ("resource", `String resource)
