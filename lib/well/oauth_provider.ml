@@ -257,7 +257,9 @@ open struct
       | Stdlib.Effect.Unhandled _ -> false
     in
     if in_eio
-    then Eio.Mutex.use_rw ~protect:true eio_mu f
+    then (
+      Eio.Mutex.lock eio_mu ;
+      Fun.protect ~finally:(fun () -> Eio.Mutex.unlock eio_mu) f )
     else Mutex.protect sys_mu f
 
   let ensure_schema_internal ?with_tx provider =

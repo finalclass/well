@@ -2662,6 +2662,7 @@ let test_rollback_journal_cancelled_schema_init () =
                   ()
               in
               let fiber1_cancelled = ref false in
+              let table_missing_after_cancel = ref false in
               let fiber2_succeeded = ref false in
               Eio.Fiber.all
                 [ (fun () ->
@@ -2672,17 +2673,28 @@ let test_rollback_journal_cancelled_schema_init () =
                               Eio.Switch.fail sw Exit ) ;
                           OAuth.ensure_schema provider )
                     with
-                    | Exit -> fiber1_cancelled := true )
+                    | Exit ->
+                        fiber1_cancelled := true ;
+                        table_missing_after_cancel :=
+                          query_opt_int
+                            db_reader
+                            "SELECT COUNT(*) FROM sqlite_master WHERE \
+                             type='table' AND name='oauth_connections'"
+                            []
+                          = Some 0 )
                 ; (fun () ->
                     Well.Env.sleep 0.005 ;
                     ignore (OAuth.list_connections provider ~user_id:1) ;
                     fiber2_succeeded := true )
                 ; (fun () ->
-                    Well.Env.sleep 0.030 ;
+                    Well.Env.sleep 0.040 ;
                     ignore (Sqlite3.exec db_reader "COMMIT") ) ] ;
               check
                 "rollback-journal fiber1 cancelled during COMMIT BUSY retry"
                 !fiber1_cancelled ;
+              check
+                "schema table rolled back and absent before reader releases"
+                !table_missing_after_cancel ;
               check
                 "rollback-journal fiber2 serialized and initialized schema \
                  after rollback"
