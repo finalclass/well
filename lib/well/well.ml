@@ -1197,18 +1197,7 @@ open struct
     Oauth._session_set_ref := (fun sid key value -> Session_store.set ~session_id:sid ~key ~value);
     Oauth._session_delete_ref := (fun sid key -> Session_store.delete ~session_id:sid ~key);
     Oauth._put_flash_ref := put_flash;
-    Oauth._log_ref := (fun msg -> Log.log "%s" msg);
-    Oauth_provider._session_get_ref := (fun sid key -> Session_store.get ~session_id:sid ~key);
-    Oauth_provider._session_set_ref := (fun sid key value -> Session_store.set ~session_id:sid ~key ~value);
-    Oauth_provider._session_delete_ref := (fun sid key -> Session_store.delete ~session_id:sid ~key);
-    Oauth_provider._session_clear_ref := (fun sid -> Session_store.clear ~session_id:sid);
-    Oauth_provider._login_ref := Auth.login;
-    Oauth_provider._current_user_ref := current_user;
-    Oauth_provider._register_get_ref := (fun path handler ->
-      Router.get path (fun req -> (handler req :> response)));
-    Oauth_provider._register_post_ref := (fun path handler ->
-      Router.post path (fun req -> (handler req :> response)));
-    Oauth_provider._log_ref := (fun msg -> Log.log "%s" msg)
+    Oauth._log_ref := (fun msg -> Log.log "%s" msg)
 
   let register_health_routes () =
     Router.get "/health" (fun _req ->
@@ -1365,7 +1354,6 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
   let net = Env.net () in
   Service._ws_rate_limit := !_ws_rate_limit;
   wire_forward_refs net;
-  Oauth_provider._register_routes ();
   Log.init ();
   let start_server () =
     Eio.Switch.run @@ fun sw ->

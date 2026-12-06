@@ -8,5 +8,9 @@
   actor_contract
   actor_workflow
   actor_store
-  actor_runtime)
+  actor_runtime
+  oauth_provider_crypto
+  oauth_provider_uri
+  oauth_provider_cimd
+  oauth_provider_store)
  (libraries eio eio_main yojson unix tls-eio mirage-crypto-rng.unix mirage-crypto-pk x509 ptime domain-name digestif base64 zarith str well_html sqlite3 zip otoml timedesc timedesc-tzdb.full well_contract))
