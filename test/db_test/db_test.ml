@@ -28,6 +28,17 @@ let () =
     ];
   };
 
+  Well.Db.register_table ~database:"nullable_migrate.sqlite" {
+    name = "nullable_items";
+    columns = [
+      { cname = "id"; sqlite_type = "INTEGER"; primary = true; nullable = false };
+      { cname = "note"; sqlite_type = "TEXT"; primary = false; nullable = true };
+      { cname = "count"; sqlite_type = "INTEGER"; primary = false; nullable = true };
+      { cname = "ratio"; sqlite_type = "REAL"; primary = false; nullable = true };
+      { cname = "required_tag"; sqlite_type = "TEXT"; primary = false; nullable = false };
+    ];
+  };
+
   let table_exists db name =
     let stmt = Sqlite3.prepare db
       "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?" in
@@ -209,6 +220,28 @@ let () =
         expect (List.exists (fun (_, msg) -> msg = "created table sqlite_reserved") logs)
         |> to_be_false
       );
+      it "leaves newly added nullable columns NULL on existing rows" (fun () ->
+        let db = Sqlite3.db_open ":memory:" in
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.db_close db))
+          (fun () ->
+            ignore (Well.Db.exec db
+              "CREATE TABLE nullable_items (id INTEGER PRIMARY KEY)" []);
+            ignore (Well.Db.exec db
+              "INSERT INTO nullable_items (id) VALUES (1)" []);
+            Well.Db.auto_migrate ~database:"nullable_migrate.sqlite" db;
+            ignore (Well.Db.exec db
+              "INSERT INTO nullable_items (id) VALUES (2)" []);
+            let rows = Well.Db.query db
+              "SELECT id, note, count, ratio, required_tag FROM nullable_items ORDER BY id"
+              []
+              (fun row ->
+                row.int 0, row.text_opt 1, row.int_opt 2, row.float_opt 3, row.text 4)
+            in
+            expect (rows = [
+              1, None, None, None, "";
+              2, None, None, None, "";
+            ]) |> to_be_true));
     );
 
     describe "CRUD operations" (fun () ->

@@ -238,12 +238,17 @@ let migrate_tables db tables =
       (* ADD COLUMN for new fields *)
       List.iter (fun col ->
         if not (List.exists (fun dc -> same_column_name dc.cname col.cname) db_cols) then begin
-          let default = match String.uppercase_ascii col.sqlite_type with
-            | "INTEGER" -> "0" | "REAL" -> "0.0" | _ -> "''"
+          let sql =
+            if col.nullable then
+              Printf.sprintf "ALTER TABLE %s ADD COLUMN %s %s"
+                (quote_id tbl.name) (quote_id col.cname) col.sqlite_type
+            else
+              let default = match String.uppercase_ascii col.sqlite_type with
+                | "INTEGER" -> "0" | "REAL" -> "0.0" | _ -> "''"
+              in
+              Printf.sprintf "ALTER TABLE %s ADD COLUMN %s %s NOT NULL DEFAULT %s"
+                (quote_id tbl.name) (quote_id col.cname) col.sqlite_type default
           in
-          let nn = if col.nullable then "" else " NOT NULL" in
-          let sql = Printf.sprintf "ALTER TABLE %s ADD COLUMN %s %s%s DEFAULT %s"
-            (quote_id tbl.name) (quote_id col.cname) col.sqlite_type nn default in
           exec_migration db
             ~success:(Printf.sprintf "%s: added column %s" tbl.name col.cname)
             sql
