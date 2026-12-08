@@ -1,0 +1,6 @@
+(executable
+ (name fragment_test)
+ (modes js)
+ (modules fragment_test)
+ (libraries well_web)
+ (preprocess (pps js_of_ocaml-ppx)))

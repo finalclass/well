@@ -13,6 +13,14 @@ let is_text_node (v : 'msg Html.vdom) = v.tag = ""
 
 let is_slot_node (v : 'msg Html.vdom) = v.tag = "#slot"
 
+let is_frag_node (v : 'msg Html.vdom) = v.tag = "#frag"
+
+let rec flatten_children (children : 'msg Html.node list) : 'msg Html.node list =
+  List.concat_map
+    (fun (`Html c as node) ->
+      if is_frag_node c then flatten_children c.children else [node])
+    children
+
 let slot_instance_id (v : 'msg Html.vdom) : string option =
   List.assoc_opt "data-well-instance" v.attrs
 
@@ -84,29 +92,50 @@ let blit_slot dispatch (v : 'msg Html.vdom) : ctrl =
     is_text = false;
   }
 
-let rec blit_dispatch dispatch (v : 'msg Html.vdom) : ctrl =
+let rec blit_frag dispatch (v : 'msg Html.vdom) : ctrl =
+  let node = Bridge.create_element "span" in
+  Bridge.set_attribute node ~name:"data-well-frag" ~value:"";
+  Bridge.set_attribute node ~name:"style" ~value:"display:contents";
+  let flat_children = flatten_children v.children in
+  let children =
+    Array.of_list
+      (List.map (fun (`Html c) -> blit_dispatch dispatch c) flat_children)
+  in
+  Array.iter
+    (fun child -> Bridge.append_child ~parent:node ~child:child.node)
+    children;
+  { vdom = Obj.repr v; node; children; unsubs = []; dispatch; is_text = false }
+
+and blit_dispatch dispatch (v : 'msg Html.vdom) : ctrl =
   if is_text_node v then
     let text = match v.text with Some s -> s | None -> "" in
     let node = Bridge.create_text_node text in
     { vdom = Obj.repr v; node; children = [||]; unsubs = []; dispatch;
       is_text = true }
   else if is_slot_node v then blit_slot dispatch v
+  else if is_frag_node v then blit_frag dispatch v
   else begin
     let node = Bridge.create_element v.tag in
     List.iter
       (fun (name, value) -> Bridge.set_attribute node ~name ~value)
       v.attrs;
     apply_bool_attrs node v.bool_attrs;
-    (match v.text, v.children with
+    let flat_children = flatten_children v.children in
+    (match v.text, flat_children with
      | Some text, [] -> Bridge.set_text node text
      | _ -> ());
     let unsubs = List.map (attach_listener dispatch node) v.handlers in
     let children =
-      Array.of_list (List.map (fun (`Html c) -> blit_dispatch dispatch c) v.children)
+      Array.of_list
+        (List.map (fun (`Html c) -> blit_dispatch dispatch c) flat_children)
     in
     Array.iter
       (fun child -> Bridge.append_child ~parent:node ~child:child.node)
       children;
+    if v.tag = "select" then
+      (match List.assoc_opt "value" v.attrs with
+       | Some value -> Bridge.set_value node value
+       | None -> ());
     { vdom = Obj.repr v; node; children; unsubs; dispatch; is_text = false }
   end
 
@@ -143,27 +172,30 @@ let sync_attrs node (old_attrs : (string * string) list)
   in
   merge (List.sort compare old_attrs) (List.sort compare new_attrs)
 
-let sync_text ctrl (old_v : 'msg Html.vdom) (new_v : 'msg Html.vdom) =
-  match new_v.children with
+let sync_text ctrl (old_v : 'msg Html.vdom) (new_v : 'msg Html.vdom)
+    (flat_new : 'msg Html.node list) =
+  let old_empty = Array.length ctrl.children = 0 in
+  match flat_new with
   | [] ->
     (match new_v.text with
      | Some text ->
-       (match old_v.children, old_v.text with
-        | [], Some old_text when old_text = text -> ()
+       (match old_empty, old_v.text with
+        | true, Some old_text when old_text = text -> ()
         | _ -> Bridge.set_text ctrl.node text)
      | None ->
-       (match old_v.children with
-        | [] -> Bridge.set_text ctrl.node ""
-        | _ -> ()))
+       if old_empty then Bridge.set_text ctrl.node "")
   | _ :: _ ->
-    (match old_v.children with
-     | [] -> Bridge.set_text ctrl.node ""
-     | _ -> ())
+    if old_empty then Bridge.set_text ctrl.node ""
 
 let detach_node ctrl =
   match Bridge.get_parent ctrl.node with
   | Some parent -> Bridge.remove_child ~parent ~child:ctrl.node
   | None -> ()
+
+let rec unsubscribe_ctrl (c : ctrl) =
+  List.iter (fun unsubscribe -> unsubscribe ()) c.unsubs;
+  c.unsubs <- [];
+  Array.iter unsubscribe_ctrl c.children
 
 let sync_handlers ctrl (new_handlers : (string * _ Html.handler) list) =
   List.iter (fun unsubscribe -> unsubscribe ()) ctrl.unsubs;
@@ -181,12 +213,20 @@ let rec sync (ctrl : ctrl) (v : 'msg Html.vdom) =
         | _ -> ())
      | None -> ())
   else if is_slot_node v then ()
+  else if is_frag_node v then
+    sync_children ctrl (flatten_children v.children)
   else begin
+    let flat_children = flatten_children v.children in
     sync_attrs ctrl.node old.attrs v.attrs;
     sync_bool_attrs ctrl.node old.bool_attrs v.bool_attrs;
     sync_handlers ctrl v.handlers;
-    sync_text ctrl old v;
-    sync_children ctrl v.children
+    sync_text ctrl old v flat_children;
+    sync_children ctrl flat_children;
+    if v.tag = "select" then
+      (match List.assoc_opt "value" v.attrs with
+       | Some value when Bridge.get_input_value ctrl.node <> value ->
+         Bridge.set_value ctrl.node value
+       | _ -> ())
   end
 
 and same_kind (old_ctrl : ctrl) (v : 'msg Html.vdom) =
@@ -194,7 +234,7 @@ and same_kind (old_ctrl : ctrl) (v : 'msg Html.vdom) =
   old_ctrl.is_text = is_text_node v && old_v.tag = v.tag
 
 and replace_child_ctrl parent (old_ctrl : ctrl) (v : 'msg Html.vdom) =
-  List.iter (fun unsubscribe -> unsubscribe ()) old_ctrl.unsubs;
+  unsubscribe_ctrl old_ctrl;
   let fresh = blit_dispatch old_ctrl.dispatch v in
   Bridge.replace_child ~parent ~old:old_ctrl.node ~new_:fresh.node;
   fresh
@@ -206,7 +246,7 @@ and sync_children ctrl (new_children : 'msg Html.node list) =
   let new_count = Array.length new_arr in
   let common = min old_count new_count in
   for i = old_count - 1 downto common do
-    List.iter (fun unsubscribe -> unsubscribe ()) old_children.(i).unsubs;
+    unsubscribe_ctrl old_children.(i);
     detach_node old_children.(i)
   done;
   let result : ctrl array = Array.make new_count (Obj.magic ()) in
@@ -255,7 +295,13 @@ let on_vdom env =
       (Message_bus.create ~instance_id (Obj.obj msg))
   in
   match Hashtbl.find_opt table instance_id with
-  | Some ctrl -> sync ctrl v
+  | Some ctrl ->
+    if same_kind ctrl v then sync ctrl v
+    else begin
+      let host = Component_access.dom_element ~instance_id in
+      let fresh = replace_child_ctrl host ctrl v in
+      Hashtbl.replace table instance_id fresh
+    end
   | None ->
     let host = Component_access.dom_element ~instance_id in
     let ctrl = blit_dispatch dispatch v in

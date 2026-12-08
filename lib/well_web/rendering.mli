@@ -25,6 +25,11 @@ type ctrl
     z ComponentAccess (tożsamość DOM zachowana). Sync [#slot] to no-op na
     projected (bez rebuild dzieci).
 
+    Specjalny [tag="#frag"] ([Html.cat]): dzieci fragmentu są rekursywnie
+    spłaszczane do listy dzieci rodzica (bez elementu opakowującego w DOM,
+    więc działa także wewnątrz [<select>] / [<table>]); fragment w korzeniu
+    komponentu renderuje się jako kontener ([span] + [display:contents]).
+
     Listenery interpretują wariant [Html.handler]: [Msg] dispatchuje msg
     ignorując event; [On_key]/[On_value] wyciągają [event.key]/
     [event.target.value] przez Bridge i dispatchują wynik; [On_form]
