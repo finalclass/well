@@ -21,6 +21,18 @@ let rec flatten_children (children : 'msg Html.node list) : 'msg Html.node list 
       if is_frag_node c then flatten_children c.children else [node])
     children
 
+let rec has_frag_node (children : 'msg Html.node list) =
+  List.exists
+    (fun (`Html c) -> is_frag_node c || has_frag_node c.children)
+    children
+
+let rec has_option_value (nodes : 'msg Html.node list) (target : string) =
+  List.exists
+    (fun (`Html (c : 'msg Html.vdom)) ->
+      (c.tag = "option" && List.assoc_opt "value" c.attrs = Some target)
+      || (c.tag = "optgroup" && has_option_value (flatten_children c.children) target))
+    nodes
+
 let slot_instance_id (v : 'msg Html.vdom) : string option =
   List.assoc_opt "data-well-instance" v.attrs
 
@@ -132,10 +144,6 @@ and blit_dispatch dispatch (v : 'msg Html.vdom) : ctrl =
     Array.iter
       (fun child -> Bridge.append_child ~parent:node ~child:child.node)
       children;
-    if v.tag = "select" then
-      (match List.assoc_opt "value" v.attrs with
-       | Some value -> Bridge.set_value node value
-       | None -> ());
     { vdom = Obj.repr v; node; children; unsubs; dispatch; is_text = false }
   end
 
@@ -222,9 +230,11 @@ let rec sync (ctrl : ctrl) (v : 'msg Html.vdom) =
     sync_handlers ctrl v.handlers;
     sync_text ctrl old v flat_children;
     sync_children ctrl flat_children;
-    if v.tag = "select" then
+    if v.tag = "select" && (has_frag_node old.children || has_frag_node v.children) then
       (match List.assoc_opt "value" v.attrs with
-       | Some value when Bridge.get_input_value ctrl.node <> value ->
+       | Some value
+         when has_option_value flat_children value
+              && Bridge.get_input_value ctrl.node <> value ->
          Bridge.set_value ctrl.node value
        | _ -> ())
   end
@@ -296,12 +306,12 @@ let on_vdom env =
   in
   match Hashtbl.find_opt table instance_id with
   | Some ctrl ->
-    if same_kind ctrl v then sync ctrl v
-    else begin
+    let old_v : 'msg Html.vdom = Obj.obj ctrl.vdom in
+    if (is_frag_node old_v || is_frag_node v) && not (same_kind ctrl v) then begin
       let host = Component_access.dom_element ~instance_id in
       let fresh = replace_child_ctrl host ctrl v in
       Hashtbl.replace table instance_id fresh
-    end
+    end else sync ctrl v
   | None ->
     let host = Component_access.dom_element ~instance_id in
     let ctrl = blit_dispatch dispatch v in
