@@ -33,6 +33,16 @@ let rec has_option_value (nodes : 'msg Html.node list) (target : string) =
       || (c.tag = "optgroup" && has_option_value (flatten_children c.children) target))
     nodes
 
+let sync_select_value node (v : 'msg Html.vdom)
+    (flat_children : 'msg Html.node list) ~had_frag =
+  if v.tag = "select" && (had_frag || has_frag_node v.children) then
+    match List.assoc_opt "value" v.attrs with
+    | Some value
+      when has_option_value flat_children value
+           && Bridge.get_input_value node <> value ->
+      Bridge.set_value node value
+    | _ -> ()
+
 let slot_instance_id (v : 'msg Html.vdom) : string option =
   List.assoc_opt "data-well-instance" v.attrs
 
@@ -144,6 +154,7 @@ and blit_dispatch dispatch (v : 'msg Html.vdom) : ctrl =
     Array.iter
       (fun child -> Bridge.append_child ~parent:node ~child:child.node)
       children;
+    sync_select_value node v flat_children ~had_frag:false;
     { vdom = Obj.repr v; node; children; unsubs; dispatch; is_text = false }
   end
 
@@ -230,13 +241,8 @@ let rec sync (ctrl : ctrl) (v : 'msg Html.vdom) =
     sync_handlers ctrl v.handlers;
     sync_text ctrl old v flat_children;
     sync_children ctrl flat_children;
-    if v.tag = "select" && (has_frag_node old.children || has_frag_node v.children) then
-      (match List.assoc_opt "value" v.attrs with
-       | Some value
-         when has_option_value flat_children value
-              && Bridge.get_input_value ctrl.node <> value ->
-         Bridge.set_value ctrl.node value
-       | _ -> ())
+    sync_select_value ctrl.node v flat_children
+      ~had_frag:(has_frag_node old.children)
   end
 
 and same_kind (old_ctrl : ctrl) (v : 'msg Html.vdom) =

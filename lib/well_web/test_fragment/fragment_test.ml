@@ -50,7 +50,7 @@ module Frag_form = struct
   let props : msg Props.t = []
 
   let init ~dispatch:_ =
-    ( { secret = ""; show_extras = false; selected = "a"; items = [ "one" ] },
+    ( { secret = ""; show_extras = false; selected = "b"; items = [ "one" ] },
       Cmd.none )
 
   let update state = function
@@ -123,9 +123,6 @@ module Frag_form = struct
               ]
             "select" ();
           extra_fields;
-          element ~attrs:[ ("class", "select-b") ]
-            ~handlers:[ ("click", Msg (Select "b")) ]
-            ~children:[ txt "pick b" ] "button" ();
           element ~attrs:[ ("class", "missing-picker"); ("value", "archived") ]
             ~children:
               [
@@ -133,6 +130,18 @@ module Frag_form = struct
                   "option" ();
                 element ~attrs:[ ("value", "active") ] ~children:[ txt "Active" ]
                   "option" ();
+              ]
+            "select" ();
+          element ~attrs:[ ("class", "frag-missing-picker"); ("value", "archived") ]
+            ~children:
+              [
+                element ~attrs:[ ("value", "") ] ~children:[ txt "Choose" ]
+                  "option" ();
+                cat
+                  [
+                    element ~attrs:[ ("value", "active") ]
+                      ~children:[ txt "Active" ] "option" ();
+                  ];
               ]
             "select" ();
           element ~attrs:[ ("class", "enable-extras") ]
@@ -233,75 +242,75 @@ let run_tests () =
         assert_eq "initial options"
           (String.concat "," (option_values host))
           "a,b";
-        assert_eq "initial select value" (select_value host) "a";
+        assert_eq "initial select value with fragment" (select_value host) "b";
         assert_eq "missing option keeps placeholder selected"
           (select_value_of host ".missing-picker")
           "";
+        assert_eq "fragment select with missing option keeps placeholder"
+          (select_value_of host ".frag-missing-picker")
+          "";
         assert_true "no initial secret" (not (has_selector host ".secret-box"));
         assert_true "no initial extras" (not (has_selector host ".extra-1"));
-        click_selector host ".select-b";
+        click_selector host ".enable-extras";
         schedule 40 (fun () ->
             try
-              assert_eq "selected b before fragment expand"
+              assert_eq "expanded options"
+                (String.concat "," (option_values host))
+                "a,e1,e2,b";
+              assert_eq "select value preserved after fragment expand"
                 (select_value host) "b";
-              click_selector host ".enable-extras";
+              assert_eq "missing option still keeps placeholder after sync"
+                (select_value_of host ".missing-picker")
+                "";
+              assert_eq "fragment missing option still keeps placeholder after sync"
+                (select_value_of host ".frag-missing-picker")
+                "";
+              assert_true "extra-1 rendered" (has_selector host ".extra-1");
+              assert_true "extra-2 rendered" (has_selector host ".extra-2");
+              click_selector host ".show-secret";
               schedule 40 (fun () ->
                   try
-                    assert_eq "expanded options"
-                      (String.concat "," (option_values host))
-                      "a,e1,e2,b";
-                    assert_eq "select value preserved after fragment expand"
-                      (select_value host) "b";
-                    assert_eq "missing option still keeps placeholder after sync"
-                      (select_value_of host ".missing-picker")
-                      "";
-                    assert_true "extra-1 rendered" (has_selector host ".extra-1");
-                    assert_true "extra-2 rendered" (has_selector host ".extra-2");
-                    click_selector host ".show-secret";
+                    assert_true "secret shown"
+                      (has_selector host ".secret-box");
+                    assert_eq "items updated after fragment"
+                      (string_of_int (item_count host))
+                      "2";
+                    click_selector host ".dismiss-btn";
                     schedule 40 (fun () ->
                         try
-                          assert_true "secret shown"
-                            (has_selector host ".secret-box");
-                          assert_eq "items updated after fragment"
-                            (string_of_int (item_count host))
-                            "2";
-                          click_selector host ".dismiss-btn";
+                          assert_true "secret dismissed"
+                            (not (has_selector host ".secret-box"));
+                          click_selector host ".disable-extras";
                           schedule 40 (fun () ->
                               try
-                                assert_true "secret dismissed"
-                                  (not (has_selector host ".secret-box"));
-                                click_selector host ".disable-extras";
+                                assert_eq "collapsed options"
+                                  (String.concat "," (option_values host))
+                                  "a,b";
+                                assert_true "extras removed"
+                                  (not (has_selector host ".extra-1")
+                                  && not (has_selector host ".extra-2"));
+                                click_selector root_host ".root-bump";
                                 schedule 40 (fun () ->
                                     try
-                                      assert_eq "collapsed options"
-                                        (String.concat "," (option_values host))
-                                        "a,b";
-                                      assert_true "extras removed"
-                                        (not (has_selector host ".extra-1")
-                                        && not (has_selector host ".extra-2"));
-                                      click_selector root_host ".root-bump";
-                                      schedule 40 (fun () ->
-                                          try
-                                            let count =
-                                              match
-                                                Js.Opt.to_option
-                                                  (root_host##querySelector
-                                                     (Js.string ".root-count"))
-                                              with
-                                              | Some el ->
-                                                Js.Opt.case el##.textContent
-                                                  (fun () -> "")
-                                                  Js.to_string
-                                              | None ->
-                                                failwith "missing .root-count"
-                                            in
-                                            assert_eq "root frag sync" count "2";
-                                            report body "PASS"
-                                          with Failure msg ->
-                                            report body ("FAIL: " ^ msg))
+                                      let count =
+                                        match
+                                          Js.Opt.to_option
+                                            (root_host##querySelector
+                                               (Js.string ".root-count"))
+                                        with
+                                        | Some el ->
+                                          Js.Opt.case el##.textContent
+                                            (fun () -> "")
+                                            Js.to_string
+                                        | None ->
+                                          failwith "missing .root-count"
+                                      in
+                                      assert_eq "root frag sync" count "2";
+                                      report body "PASS"
                                     with Failure msg ->
                                       report body ("FAIL: " ^ msg))
-                              with Failure msg -> report body ("FAIL: " ^ msg))
+                              with Failure msg ->
+                                report body ("FAIL: " ^ msg))
                         with Failure msg -> report body ("FAIL: " ^ msg))
                   with Failure msg -> report body ("FAIL: " ^ msg))
             with Failure msg -> report body ("FAIL: " ^ msg))
