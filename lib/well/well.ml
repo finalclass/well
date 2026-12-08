@@ -958,7 +958,7 @@ let handle_connection flow _addr =
       let wants_close = client_wants_close hdrs in
       match extract_stream resp with
       | Some (cfg, extra_hdrs) ->
-          write_stream_response flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
+          write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
           `Close
       | None ->
           let resolved = Compress.maybe_compress hdrs (resolve resp) in

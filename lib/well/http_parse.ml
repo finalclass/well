@@ -94,6 +94,7 @@ let status_text = function
   | 200 -> "OK"
   | 201 -> "Created"
   | 204 -> "No Content"
+  | 206 -> "Partial Content"
   | 301 -> "Moved Permanently"
   | 302 -> "Found"
   | 304 -> "Not Modified"
@@ -101,15 +102,20 @@ let status_text = function
   | 401 -> "Unauthorized"
   | 403 -> "Forbidden"
   | 404 -> "Not Found"
-  | 206 -> "Partial Content"
   | 405 -> "Method Not Allowed"
   | 408 -> "Request Timeout"
   | 413 -> "Payload Too Large"
+  | 415 -> "Unsupported Media Type"
   | 416 -> "Range Not Satisfiable"
   | 429 -> "Too Many Requests"
   | 431 -> "Request Header Fields Too Large"
   | 500 -> "Internal Server Error"
+  | 502 -> "Bad Gateway"
+  | 503 -> "Service Unavailable"
   | code -> string_of_int code
+
+let has_header name headers =
+  List.exists (fun (k, _) -> String.lowercase_ascii k = name) headers
 
 let write_response ?(keep_alive=false) ?(head=false) flow resolved =
   let buf = Buffer.create 256 in
@@ -120,9 +126,10 @@ let write_response ?(keep_alive=false) ?(head=false) flow resolved =
     (fun (k, v) ->
       Buffer.add_string buf (Printf.sprintf "%s: %s\r\n" k v))
     resolved.r_headers;
-  Buffer.add_string buf
-    (Printf.sprintf "Content-Length: %d\r\n"
-       (String.length resolved.r_body));
+  if not (head && has_header "content-length" resolved.r_headers) then
+    Buffer.add_string buf
+      (Printf.sprintf "Content-Length: %d\r\n"
+         (String.length resolved.r_body));
   if keep_alive then
     Buffer.add_string buf "Connection: keep-alive\r\n"
   else
@@ -131,48 +138,59 @@ let write_response ?(keep_alive=false) ?(head=false) flow resolved =
   if not head then Buffer.add_string buf resolved.r_body;
   Eio.Flow.copy_string (Buffer.contents buf) flow
 
-let write_chunked_body flow cfg extra_headers =
+let write_stream_body ?(head=false) flow cfg extra_headers =
+  let all_headers = cfg.stream_headers @ extra_headers in
+  let fixed_length = has_header "content-length" all_headers in
   let buf = Buffer.create 256 in
   Buffer.add_string buf
     (Printf.sprintf "HTTP/1.1 %d %s\r\n" cfg.stream_status
        (status_text cfg.stream_status));
-  Buffer.add_string buf
-    (Printf.sprintf "Content-Type: %s\r\n" cfg.stream_content_type);
-  Buffer.add_string buf "Transfer-Encoding: chunked\r\n";
+  if not (has_header "content-type" all_headers) then
+    Buffer.add_string buf
+      (Printf.sprintf "Content-Type: %s\r\n" cfg.stream_content_type);
+  if (not fixed_length) && not head then
+    Buffer.add_string buf "Transfer-Encoding: chunked\r\n";
   List.iter
     (fun (k, v) ->
       Buffer.add_string buf (Printf.sprintf "%s: %s\r\n" k v))
-    (cfg.stream_headers @ extra_headers);
+    all_headers;
   Buffer.add_string buf "Connection: close\r\n";
   Buffer.add_string buf "\r\n";
   Eio.Flow.copy_string (Buffer.contents buf) flow;
-  let write_chunk data =
-    if String.length data > 0 then begin
-      let chunk =
-        Printf.sprintf "%x\r\n%s\r\n" (String.length data) data
+  if not head then begin
+    if fixed_length then
+      cfg.stream_fn (fun data ->
+        if String.length data > 0 then Eio.Flow.copy_string data flow)
+    else begin
+      let write_chunk data =
+        if String.length data > 0 then begin
+          let chunk =
+            Printf.sprintf "%x\r\n%s\r\n" (String.length data) data
+          in
+          Eio.Flow.copy_string chunk flow
+        end
       in
-      Eio.Flow.copy_string chunk flow
+      match
+        try
+          cfg.stream_fn write_chunk;
+          `Ok
+        with exn -> `Fail exn
+      with
+      | `Ok -> Eio.Flow.copy_string "0\r\n\r\n" flow
+      | `Fail exn -> raise exn
     end
-  in
-  match
-    try
-      cfg.stream_fn write_chunk;
-      `Ok
-    with exn -> `Fail exn
-  with
-  | `Ok -> Eio.Flow.copy_string "0\r\n\r\n" flow
-  | `Fail exn -> raise exn
+  end
 
-let write_stream_response flow cfg extra_headers =
+let write_stream_response ?(head=false) flow cfg extra_headers =
   match cfg.stream_open with
-  | None -> write_chunked_body flow cfg extra_headers
+  | None -> write_stream_body ~head flow cfg extra_headers
   | Some open_fn ->
       Eio.Switch.run @@ fun sw ->
         match open_fn sw with
         | Stream_reject resp ->
-            write_response ~keep_alive:false ~head:false flow (resolve resp)
+            write_response ~keep_alive:false ~head flow (resolve resp)
         | Stream_accept accepted ->
-            write_chunked_body flow
+            write_stream_body ~head flow
               { stream_status = accepted.accept_status;
                 stream_content_type = accepted.accept_content_type;
                 stream_headers = accepted.accept_headers;

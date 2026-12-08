@@ -72,6 +72,29 @@ let () =
     (Html.div ~children:[Html.txt "hi"] () :> Well.response));
   Well.get "/t/custom-header" (fun _req ->
     Well.text "x" |> Well.header "X-Custom" "yes");
+  Well.get "/t/head-cl" (fun req ->
+    if req.meth = "HEAD" then
+      Well.text ""
+      |> Well.header "Content-Type" "application/pdf"
+      |> Well.header "Content-Length" "4096"
+      |> Well.header "Accept-Ranges" "bytes"
+    else
+      Well.text "body");
+  Well.get "/t/stream-fixed" (fun _req ->
+    Well.stream_open (fun _sw ->
+      Well.Stream_accept {
+        accept_status = 206;
+        accept_content_type = "application/pdf";
+        accept_headers = [
+          ("Content-Length", "10");
+          ("Content-Range", "bytes 0-9/100");
+          ("Accept-Ranges", "bytes");
+        ];
+        accept_iter = (fun write -> write "01234"; write "56789");
+      }));
+  Well.get "/t/stream-chunked" (fun _req ->
+    Well.stream ~content_type:"text/plain" (fun write ->
+      write "abc"; write "def"));
 
   Well.with_test_server ~disable_cap:true (fun port ->
     let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
@@ -118,6 +141,34 @@ let () =
       String.lowercase_ascii k = "x-custom" && v = "yes"
     ) resp.headers in
     check "custom header" has_header;
+
+    let head_resp = Well.fetch ~method_:"HEAD" (url "/t/head-cl") in
+    let cl_headers = List.filter (fun (k, _) ->
+      String.lowercase_ascii k = "content-length"
+    ) head_resp.headers in
+    check "HEAD status 200" (head_resp.status = 200);
+    check "HEAD single Content-Length" (List.length cl_headers = 1 && snd (List.hd cl_headers) = "4096");
+    check "HEAD empty body" (head_resp.body = "");
+
+    let fixed_resp = Well.fetch (url "/t/stream-fixed") in
+    let has_te_fixed = List.exists (fun (k, _) ->
+      String.lowercase_ascii k = "transfer-encoding"
+    ) fixed_resp.headers in
+    let cl_fixed = List.find_map (fun (k, v) ->
+      if String.lowercase_ascii k = "content-length" then Some v else None
+    ) fixed_resp.headers in
+    check "stream-fixed status 206" (fixed_resp.status = 206);
+    check "stream-fixed no Transfer-Encoding" (not has_te_fixed);
+    check "stream-fixed Content-Length 10" (cl_fixed = Some "10");
+    check "stream-fixed body" (fixed_resp.body = "0123456789");
+
+    let chunked_resp = Well.fetch (url "/t/stream-chunked") in
+    let has_te_chunked = List.exists (fun (k, v) ->
+      String.lowercase_ascii k = "transfer-encoding" && String.lowercase_ascii v = "chunked"
+    ) chunked_resp.headers in
+    check "stream-chunked status 200" (chunked_resp.status = 200);
+    check "stream-chunked Transfer-Encoding" has_te_chunked;
+    check "stream-chunked body" (chunked_resp.body = "abcdef");
 
     let routes = Well.list_routes () in
     let paths = List.map (fun (_, p, _) -> p) routes in
