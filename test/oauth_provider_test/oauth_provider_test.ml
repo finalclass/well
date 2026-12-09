@@ -1481,6 +1481,22 @@ let test_metadata_and_www_authenticate () =
             ~has_auth_header:false
             empty_provider
         = {|Bearer resource_metadata="https://fallback.example.com/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "invalid CRLF origin is dropped in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"http://evil.example\r\nX-Injected: 1"
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "quoted origin is dropped in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:{|http://evil.example",evil="1|}
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
         ) )
 
 let test_scope_ids_migration_and_transactional_reset () =

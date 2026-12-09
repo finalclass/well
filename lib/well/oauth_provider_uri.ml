@@ -10,7 +10,7 @@ open struct
 
   let has_bad_chars s =
     String.exists
-      (fun c -> Char.code c <= 32 || Char.code c >= 127 || c = '\\')
+      (fun c -> Char.code c <= 32 || Char.code c >= 127 || c = '\\' || c = '"')
       s
 
   let split_scheme s =
@@ -232,7 +232,7 @@ let normalize_origin raw =
   let base = String.trim raw |> strip_trailing_slash in
   match parse base with
   | Some u -> format_origin u
-  | None -> base
+  | None -> ""
 
 let canonical_resource ~origin ~resource_path =
   let origin = normalize_origin origin in

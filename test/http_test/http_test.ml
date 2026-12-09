@@ -95,6 +95,16 @@ let () =
   Well.get "/t/stream-chunked" (fun _req ->
     Well.stream ~content_type:"text/plain" (fun write ->
       write "abc"; write "def"));
+  Well.get "/t/crlf-redirect" (fun _req ->
+    Well.redirect "/next?x=a\r\nX-Injected: evil");
+  Well.get "/t/crlf-header" (fun _req ->
+    Well.text "ok" |> Well.header "X-Test" "a\nb");
+  Well.get "/t/bad-header-name" (fun _req ->
+    Well.text "ok" |> Well.header "X-Bad: Name" "val");
+  Well.get "/t/crlf-stream" (fun _req ->
+    Well.stream ~content_type:"text/plain"
+      ~headers:[("X-Stream", "a\r\nX-Injected: 1")]
+      (fun write -> write "body"));
 
   Well.with_test_server ~disable_cap:true (fun port ->
     let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
@@ -169,6 +179,37 @@ let () =
     check "stream-chunked status 200" (chunked_resp.status = 200);
     check "stream-chunked Transfer-Encoding" has_te_chunked;
     check "stream-chunked body" (chunked_resp.body = "abcdef");
+
+    let crlf_redir = Well.fetch (url "/t/crlf-redirect") in
+    let has_injected hdrs =
+      List.exists (fun (k, _) -> String.lowercase_ascii k = "x-injected") hdrs
+    in
+    check "CRLF in redirect returns 500" (crlf_redir.status = 500);
+    check "CRLF in redirect emits no X-Injected" (not (has_injected crlf_redir.headers));
+
+    let crlf_hdr = Well.fetch (url "/t/crlf-header") in
+    check "LF in response header returns 500" (crlf_hdr.status = 500);
+
+    let bad_name = Well.fetch (url "/t/bad-header-name") in
+    check "invalid header name returns 500" (bad_name.status = 500);
+
+    let crlf_stream = Well.fetch (url "/t/crlf-stream") in
+    check "CRLF in stream header returns 500" (crlf_stream.status = 500);
+    check "CRLF in stream header emits no X-Injected" (not (has_injected crlf_stream.headers));
+
+    let bad_req_id =
+      Well.fetch ~headers:[("X-Request-ID", "foo\rbar")] (url "/t/ok")
+    in
+    let returned_req_id =
+      List.find_map (fun (k, v) ->
+        if String.lowercase_ascii k = "x-request-id" then Some v else None
+      ) bad_req_id.headers
+    in
+    check "bare CR in X-Request-ID is replaced" (
+      bad_req_id.status = 200
+      && match returned_req_id with
+         | Some id -> id <> "foo\rbar" && not (String.contains id '\r')
+         | None -> false);
 
     let routes = Well.list_routes () in
     let paths = List.map (fun (_, p, _) -> p) routes in

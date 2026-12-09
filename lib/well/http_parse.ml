@@ -10,6 +10,9 @@ exception Body_too_large
 (** Raised when request headers exceed the allowed count or byte size. *)
 exception Headers_too_large
 
+(** Raised when a response header name or value contains invalid characters. *)
+exception Invalid_header of string
+
 (* ── Request parsing ─────────────────────────────────────────────── *)
 
 let read_line_crlf reader =
@@ -117,6 +120,27 @@ let status_text = function
 let has_header name headers =
   List.exists (fun (k, _) -> String.lowercase_ascii k = name) headers
 
+let is_tchar = function
+  | '0' .. '9'
+  | 'a' .. 'z'
+  | 'A' .. 'Z'
+  | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_'
+  | '`' | '|' | '~' ->
+      true
+  | _ -> false
+
+let is_valid_header_name name =
+  String.length name > 0 && String.for_all is_tchar name
+
+let is_valid_header_value value =
+  not (String.exists (fun c -> c = '\r' || c = '\n' || c = '\000') value)
+
+let validate_header name value =
+  if not (is_valid_header_name name) then
+    raise (Invalid_header (Printf.sprintf "invalid header name: %S" name));
+  if not (is_valid_header_value value) then
+    raise (Invalid_header (Printf.sprintf "invalid header value for %s" name))
+
 let write_response ?(keep_alive=false) ?(head=false) flow resolved =
   let buf = Buffer.create 256 in
   Buffer.add_string buf
@@ -124,6 +148,7 @@ let write_response ?(keep_alive=false) ?(head=false) flow resolved =
        (status_text resolved.r_status));
   List.iter
     (fun (k, v) ->
+      validate_header k v;
       Buffer.add_string buf (Printf.sprintf "%s: %s\r\n" k v))
     resolved.r_headers;
   if not (head && has_header "content-length" resolved.r_headers) then
@@ -145,13 +170,16 @@ let write_stream_body ?(head=false) flow cfg extra_headers =
   Buffer.add_string buf
     (Printf.sprintf "HTTP/1.1 %d %s\r\n" cfg.stream_status
        (status_text cfg.stream_status));
-  if not (has_header "content-type" all_headers) then
+  if not (has_header "content-type" all_headers) then begin
+    validate_header "Content-Type" cfg.stream_content_type;
     Buffer.add_string buf
-      (Printf.sprintf "Content-Type: %s\r\n" cfg.stream_content_type);
+      (Printf.sprintf "Content-Type: %s\r\n" cfg.stream_content_type)
+  end;
   if (not fixed_length) && not head then
     Buffer.add_string buf "Transfer-Encoding: chunked\r\n";
   List.iter
     (fun (k, v) ->
+      validate_header k v;
       Buffer.add_string buf (Printf.sprintf "%s: %s\r\n" k v))
     all_headers;
   Buffer.add_string buf "Connection: close\r\n";

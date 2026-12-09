@@ -525,6 +525,7 @@ let () = Middleware._form_params_fn := form_params
 (* ── HTTP parsing & writing (delegated to Http_parse module) ──────── *)
 
 exception Headers_too_large = Http_parse.Headers_too_large
+exception Invalid_header = Http_parse.Invalid_header
 
 let parse_request_line = Http_parse.parse_request_line
 let parse_headers = Http_parse.parse_headers
@@ -886,8 +887,8 @@ let handle_connection flow _addr =
       in
       let req_id =
         match List.assoc_opt "x-request-id" hdrs with
-        | Some id -> id
-        | None -> generate_request_id ()
+        | Some id when Http_parse.is_valid_header_value id -> id
+        | _ -> generate_request_id ()
       in
       Domain.DLS.set Middleware._current_request_id (Some req_id);
       let req =
@@ -956,17 +957,36 @@ let handle_connection flow _addr =
           Log.log ~level:"error" "metrics flow: %s" (Printexc.to_string exn)
       end;
       let wants_close = client_wants_close hdrs in
+      let send_invalid_header_error msg =
+        Log.log ~level:"error" "refused response with invalid header: %s" msg;
+        Telemetry.incr_errors ();
+        let r = {
+          r_status = 500;
+          r_headers = [
+            ("X-Request-ID", req_id);
+            ("Content-Type", "text/plain; charset=utf-8");
+          ];
+          r_body = "Internal Server Error";
+        } in
+        (try write_response ~keep_alive:false ~head:(meth = "HEAD") flow r
+         with _ -> ());
+        `Close
+      in
       match extract_stream resp with
       | Some (cfg, extra_hdrs) ->
-          write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
-          `Close
+          (try
+             write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
+             `Close
+           with Invalid_header msg -> send_invalid_header_error msg)
       | None ->
           let resolved = Compress.maybe_compress hdrs (resolve resp) in
           let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
           if resolved.r_status >= 500 then Telemetry.incr_errors ();
           let ka = not wants_close && not (Drain.requested ()) in
-          write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
-          if ka then `KeepAlive else `Close
+          (try
+             write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
+             if ka then `KeepAlive else `Close
+           with Invalid_header msg -> send_invalid_header_error msg)
   in
   let timed_http_request meth path hdrs query_params =
     let result = ref `Close in
@@ -1123,7 +1143,13 @@ let handle_http80 ~domain flow _addr =
         r_headers = [("Location", location)];
         r_body = "";
       } in
-      write_response flow resolved;
+      (try write_response flow resolved
+       with Invalid_header _ ->
+         write_response flow {
+           r_status = 400;
+           r_headers = [("Content-Type", "text/plain")];
+           r_body = "Bad Request";
+         });
       close_flow ()
     end
   in
