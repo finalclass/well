@@ -683,7 +683,15 @@ let client_wants_close hdrs =
   | Some v -> String.lowercase_ascii v = "close"
   | None -> false
 
+let enable_tcp_nodelay flow =
+  match Eio_unix.Resource.fd_opt flow with
+  | None -> ()
+  | Some fd ->
+      Eio_unix.Fd.use ~if_closed:(fun () -> ()) fd (fun unix_fd ->
+        try Unix.setsockopt unix_fd Unix.TCP_NODELAY true with _ -> ())
+
 let handle_connection flow _addr =
+  enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
   let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
   let reader =
@@ -1073,6 +1081,7 @@ let handle_connection flow _addr =
 (* ── TLS support ──────────────────────────────────────────────────── *)
 
 let handle_tls_connection tls_cfg flow addr =
+  enable_tcp_nodelay flow;
   let tls_flow =
     try Some (Tls_eio.server_of_flow tls_cfg flow)
     with
@@ -1101,6 +1110,7 @@ let load_tls_config ~cert ~key =
 (* ── Port 80 HTTP handler (ACME challenges + HTTPS redirect) ───── *)
 
 let handle_http80 ~domain flow _addr =
+  enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
   let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
   let reader =

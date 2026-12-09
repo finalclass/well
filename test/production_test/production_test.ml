@@ -249,6 +249,10 @@ let () =
   Well.get "/t/prod/error-custom" (fun _req ->
     failwith "custom handled");
 
+  let large_payload = String.make 16384 'a' in
+  Well.get "/t/prod/large-nodelay" (fun _req ->
+    Well.text large_payload);
+
   (* Middleware ordering *)
   let order_log = ref [] in
   let mw_a : Well.middleware = fun next req ->
@@ -842,6 +846,54 @@ let () =
     Well._max_connections := saved_max_conn;
     Well._max_connections_per_ip := saved_max_ip;
     Well._max_requests_per_connection := saved_max_req;
+
+    (* ══════════════════════════════════════════════════════════════
+       26. TCP_NODELAY — >4 KB response without 40 ms Nagle/Delayed-ACK stall
+       ══════════════════════════════════════════════════════════════ *)
+    Eio.Switch.run (fun sw ->
+      let flow =
+        Eio.Net.connect ~sw (Well.Env.net ())
+          (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
+      let req_bytes =
+        Printf.sprintf
+          "GET /t/prod/large-nodelay HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: keep-alive\r\n\r\n"
+          port
+      in
+      let read_one () =
+        Eio.Flow.write flow [ Cstruct.of_string req_bytes ];
+        let _status_line = Eio.Buf_read.line reader in
+        let cl = ref 0 in
+        let rec hdrs () =
+          let line = Eio.Buf_read.line reader in
+          let line =
+            if String.length line > 0 && line.[String.length line - 1] = '\r'
+            then String.sub line 0 (String.length line - 1)
+            else line
+          in
+          if line <> "" then begin
+            let lower = String.lowercase_ascii line in
+            if String.length lower > 15 && String.sub lower 0 15 = "content-length:" then
+              cl := int_of_string (String.trim (String.sub line 15 (String.length line - 15)));
+            hdrs ()
+          end
+        in
+        hdrs ();
+        Eio.Buf_read.take !cl reader
+      in
+      let _ = read_one () in
+      let t0 = Unix.gettimeofday () in
+      let all_ok = ref true in
+      for _ = 1 to 5 do
+        let body = read_one () in
+        if String.length body <> 16384 then all_ok := false
+      done;
+      let elapsed_ms = (Unix.gettimeofday () -. t0) *. 1000.0 in
+      check "tcp-nodelay: 16KB body intact on keep-alive" !all_ok;
+      check
+        (Printf.sprintf "tcp-nodelay: 5x16KB keep-alive %.1fms < 100ms" elapsed_ms)
+        (elapsed_ms < 100.0));
 
     (* ══════════════════════════════════════════════════════════════
        DONE

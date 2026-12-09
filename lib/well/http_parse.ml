@@ -141,8 +141,14 @@ let validate_header name value =
   if not (is_valid_header_value value) then
     raise (Invalid_header (Printf.sprintf "invalid header value for %s" name))
 
+let write_all flow data =
+  if String.length data > 0 then
+    Eio.Flow.write flow [ Cstruct.of_string data ]
+
 let write_response ?(keep_alive=false) ?(head=false) flow resolved =
-  let buf = Buffer.create 256 in
+  let buf =
+    Buffer.create (256 + if head then 0 else String.length resolved.r_body)
+  in
   Buffer.add_string buf
     (Printf.sprintf "HTTP/1.1 %d %s\r\n" resolved.r_status
        (status_text resolved.r_status));
@@ -161,7 +167,7 @@ let write_response ?(keep_alive=false) ?(head=false) flow resolved =
     Buffer.add_string buf "Connection: close\r\n";
   Buffer.add_string buf "\r\n";
   if not head then Buffer.add_string buf resolved.r_body;
-  Eio.Flow.copy_string (Buffer.contents buf) flow
+  write_all flow (Buffer.contents buf)
 
 let write_stream_body ?(head=false) flow cfg extra_headers =
   let all_headers = cfg.stream_headers @ extra_headers in
@@ -184,18 +190,17 @@ let write_stream_body ?(head=false) flow cfg extra_headers =
     all_headers;
   Buffer.add_string buf "Connection: close\r\n";
   Buffer.add_string buf "\r\n";
-  Eio.Flow.copy_string (Buffer.contents buf) flow;
+  write_all flow (Buffer.contents buf);
   if not head then begin
     if fixed_length then
-      cfg.stream_fn (fun data ->
-        if String.length data > 0 then Eio.Flow.copy_string data flow)
+      cfg.stream_fn (fun data -> write_all flow data)
     else begin
       let write_chunk data =
         if String.length data > 0 then begin
           let chunk =
             Printf.sprintf "%x\r\n%s\r\n" (String.length data) data
           in
-          Eio.Flow.copy_string chunk flow
+          write_all flow chunk
         end
       in
       match
@@ -204,7 +209,7 @@ let write_stream_body ?(head=false) flow cfg extra_headers =
           `Ok
         with exn -> `Fail exn
       with
-      | `Ok -> Eio.Flow.copy_string "0\r\n\r\n" flow
+      | `Ok -> write_all flow "0\r\n\r\n"
       | `Fail exn -> raise exn
     end
   end
