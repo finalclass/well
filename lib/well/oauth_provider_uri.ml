@@ -96,10 +96,15 @@ open struct
         decoded = "." || decoded = ".." )
 
   let valid_hostname host =
-    host <> ""
-    && (not (String.contains host ' '))
-    && (not (String.starts_with ~prefix:"." host))
-    && not (String.ends_with ~suffix:"." host)
+    let base =
+      if String.length host > 1 && String.ends_with ~suffix:"." host
+      then String.sub host 0 (String.length host - 1)
+      else host
+    in
+    base <> ""
+    && (not (String.contains base ' '))
+    && (not (String.starts_with ~prefix:"." base))
+    && not (String.ends_with ~suffix:"." base)
 
   let is_numeric_label s =
     let len = String.length s in

@@ -1497,7 +1497,102 @@ let test_metadata_and_www_authenticate () =
             ~has_auth_header:false
             empty_provider
         = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
-        ) )
+        ) ;
+      check
+        "FQDN origin with trailing dot is accepted in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://dg.example.com."
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="https://dg.example.com./.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "dot-only origin is dropped in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://."
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "double trailing dot origin is dropped in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://dg.example.com.."
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      let fqdn_db, fqdn_with_db = make_mem_db () in
+      Fun.protect
+        ~finally:(fun () -> ignore (Sqlite3.db_close fqdn_db))
+        (fun () ->
+          let fqdn_clock = ref 1_700_000_000 in
+          let fqdn_cfg =
+            OAuth.make_config
+              ~public_base_url:(fun () -> "https://dg.example.com.")
+              ~resource_path:"/mcp"
+              ~supported_scopes:["mcp:read"; "offline_access"]
+              ~available_grants:(fun () -> [("mcp:read", true)])
+              ~validate_grants:(fun grants -> grants = ["mcp:read"])
+              ~is_user_active:(fun ~user_id:_ -> true)
+              ~now_s:(fun () -> !fqdn_clock)
+              ~with_db:fqdn_with_db
+              ()
+          in
+          let fqdn_provider = OAuth.create fqdn_cfg in
+          ( match OAuth.authorization_server_metadata fqdn_provider with
+          | `Assoc pairs ->
+              check
+                "ASM preserves trailing-dot FQDN issuer"
+                ( List.assoc_opt "issuer" pairs
+                = Some (`String "https://dg.example.com.") )
+          | _ -> check "ASM for trailing-dot FQDN is JSON object" false ) ;
+          ( match OAuth.protected_resource_metadata fqdn_provider with
+          | `Assoc pairs ->
+              check
+                "PRM preserves trailing-dot FQDN resource"
+                ( List.assoc_opt "resource" pairs
+                = Some (`String "https://dg.example.com./mcp") )
+          | _ -> check "PRM for trailing-dot FQDN is JSON object" false ) ;
+          let redirect_uri = "https://client.example.com/callback" in
+          let client = register_public_client fqdn_provider ~redirect_uri () in
+          let _, issued =
+            complete_auth_code_flow
+              fqdn_provider
+              ~client_id:client.client_id
+              ~redirect_uri
+              ~user_id:1
+              ~session_id:"sess-fqdn"
+              ~verifier:"verifier-fqdn-trailing-dot-0123456789abcdef012345"
+              ~grants:["mcp:read"]
+              ~scope_ids:None
+              ~resource:"https://dg.example.com./mcp"
+              ()
+          in
+          let refresh_token = Option.get issued.refresh_token in
+          fqdn_clock := !fqdn_clock + 60 ;
+          match
+            OAuth.exchange_token
+              fqdn_provider
+              { grant_type= "refresh_token"
+              ; client_id= client.client_id
+              ; client_secret= None
+              ; auth_method= "none"
+              ; code= None
+              ; redirect_uri= None
+              ; code_verifier= None
+              ; refresh_token= Some refresh_token
+              ; scope= None
+              ; resource= None }
+          with
+          | OAuth.Issued refreshed ->
+              check
+                "refresh token succeeds for trailing-dot FQDN base_url"
+                (refreshed.access_token <> issued.access_token)
+          | _ ->
+              check
+                "refresh token succeeds for trailing-dot FQDN base_url"
+                false ) )
 
 let test_scope_ids_migration_and_transactional_reset () =
   let db, with_db = make_mem_db () in
