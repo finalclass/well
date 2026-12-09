@@ -10,6 +10,6 @@
 (source
  (fetch
   (url
-   git+https://github.com/finalclass/cyrograf#8339401272a1c53b811a81da1a2289bd5a2192d4)))
+   git+https://github.com/finalclass/cyrograf#2b87595893f6d6800e3844738c6fb329e937f373)))
 
 (dev)

@@ -13,7 +13,7 @@
 ; github.com/finalclass/cyrograf (main). Do not replace with a home path,
 ; placeholder SHA or a rewritten single root commit.
 (pin
- (url "git+https://github.com/finalclass/cyrograf#8339401272a1c53b811a81da1a2289bd5a2192d4")
+ (url "git+https://github.com/finalclass/cyrograf#2b87595893f6d6800e3844738c6fb329e937f373")
  (package
   (name cyrograf)))
 
