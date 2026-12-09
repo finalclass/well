@@ -1507,6 +1507,30 @@ let test_metadata_and_www_authenticate () =
         = {|Bearer resource_metadata="https://dg.example.com./.well-known/oauth-protected-resource", scope="read"|}
         ) ;
       check
+        "FQDN origin with trailing dot and explicit default port is preserved \
+         in WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://dg.example.com.:443"
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="https://dg.example.com.:443/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "FQDN origin with trailing dot and extra path is dropped in \
+         WWW-Authenticate"
+        ( OAuth.www_authenticate_header
+            ~origin:"https://dg.example.com./extra"
+            ~has_auth_header:false
+            empty_provider
+        = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
+        ) ;
+      check
+        "trailing-dot redirect URI remains rejected"
+        (not (OAuth.valid_redirect_uri "https://client.example.com./callback")) ;
+      check
+        "trailing-dot client URI remains rejected"
+        (not (OAuth.valid_client_uri "https://client.example.com./")) ;
+      check
         "dot-only origin is dropped in WWW-Authenticate"
         ( OAuth.www_authenticate_header
             ~origin:"https://."
@@ -1522,77 +1546,119 @@ let test_metadata_and_www_authenticate () =
             empty_provider
         = {|Bearer resource_metadata="/.well-known/oauth-protected-resource", scope="read"|}
         ) ;
-      let fqdn_db, fqdn_with_db = make_mem_db () in
-      Fun.protect
-        ~finally:(fun () -> ignore (Sqlite3.db_close fqdn_db))
-        (fun () ->
-          let fqdn_clock = ref 1_700_000_000 in
-          let fqdn_cfg =
-            OAuth.make_config
-              ~public_base_url:(fun () -> "https://dg.example.com.")
-              ~resource_path:"/mcp"
-              ~supported_scopes:["mcp:read"; "offline_access"]
-              ~available_grants:(fun () -> [("mcp:read", true)])
-              ~validate_grants:(fun grants -> grants = ["mcp:read"])
-              ~is_user_active:(fun ~user_id:_ -> true)
-              ~now_s:(fun () -> !fqdn_clock)
-              ~with_db:fqdn_with_db
-              ()
-          in
-          let fqdn_provider = OAuth.create fqdn_cfg in
-          ( match OAuth.authorization_server_metadata fqdn_provider with
-          | `Assoc pairs ->
-              check
-                "ASM preserves trailing-dot FQDN issuer"
-                ( List.assoc_opt "issuer" pairs
-                = Some (`String "https://dg.example.com.") )
-          | _ -> check "ASM for trailing-dot FQDN is JSON object" false ) ;
-          ( match OAuth.protected_resource_metadata fqdn_provider with
-          | `Assoc pairs ->
-              check
-                "PRM preserves trailing-dot FQDN resource"
-                ( List.assoc_opt "resource" pairs
-                = Some (`String "https://dg.example.com./mcp") )
-          | _ -> check "PRM for trailing-dot FQDN is JSON object" false ) ;
-          let redirect_uri = "https://client.example.com/callback" in
-          let client = register_public_client fqdn_provider ~redirect_uri () in
-          let _, issued =
-            complete_auth_code_flow
-              fqdn_provider
-              ~client_id:client.client_id
-              ~redirect_uri
-              ~user_id:1
-              ~session_id:"sess-fqdn"
-              ~verifier:"verifier-fqdn-trailing-dot-0123456789abcdef012345"
-              ~grants:["mcp:read"]
-              ~scope_ids:None
-              ~resource:"https://dg.example.com./mcp"
-              ()
-          in
-          let refresh_token = Option.get issued.refresh_token in
-          fqdn_clock := !fqdn_clock + 60 ;
-          match
-            OAuth.exchange_token
-              fqdn_provider
-              { grant_type= "refresh_token"
-              ; client_id= client.client_id
-              ; client_secret= None
-              ; auth_method= "none"
-              ; code= None
-              ; redirect_uri= None
-              ; code_verifier= None
-              ; refresh_token= Some refresh_token
-              ; scope= None
-              ; resource= None }
-          with
-          | OAuth.Issued refreshed ->
-              check
-                "refresh token succeeds for trailing-dot FQDN base_url"
-                (refreshed.access_token <> issued.access_token)
-          | _ ->
-              check
-                "refresh token succeeds for trailing-dot FQDN base_url"
-                false ) )
+      let check_fqdn_refresh ~label ~base_url ~expected_resource =
+        let fqdn_db, fqdn_with_db = make_mem_db () in
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.db_close fqdn_db))
+          (fun () ->
+            let fqdn_clock = ref 1_700_000_000 in
+            let fqdn_cfg =
+              OAuth.make_config
+                ~public_base_url:(fun () -> base_url)
+                ~resource_path:"/mcp"
+                ~supported_scopes:["mcp:read"; "offline_access"]
+                ~available_grants:(fun () -> [("mcp:read", true)])
+                ~validate_grants:(fun grants -> grants = ["mcp:read"])
+                ~is_user_active:(fun ~user_id:_ -> true)
+                ~now_s:(fun () -> !fqdn_clock)
+                ~with_db:fqdn_with_db
+                ()
+            in
+            let fqdn_provider = OAuth.create fqdn_cfg in
+            ( match
+                OAuth.register_client
+                  ~client_ip:"203.0.113.20"
+                  fqdn_provider
+                  { client_name= Some "Trailing Dot Client"
+                  ; redirect_uris= ["https://client.example.com./callback"]
+                  ; grant_types= None
+                  ; response_types= None
+                  ; token_endpoint_auth_method= Some "none"
+                  ; client_uri= None }
+              with
+            | OAuth.Invalid err ->
+                check
+                  (label ^ ": DCR rejects trailing-dot redirect URI")
+                  (err.code = "invalid_redirect_uri")
+            | _ ->
+                check (label ^ ": DCR rejects trailing-dot redirect URI") false
+            ) ;
+            ( match OAuth.authorization_server_metadata fqdn_provider with
+            | `Assoc pairs ->
+                check
+                  (label ^ ": ASM preserves trailing-dot FQDN issuer")
+                  (List.assoc_opt "issuer" pairs = Some (`String base_url))
+            | _ -> check (label ^ ": ASM is JSON object") false ) ;
+            ( match OAuth.protected_resource_metadata fqdn_provider with
+            | `Assoc pairs ->
+                check
+                  (label ^ ": PRM preserves trailing-dot FQDN resource")
+                  ( List.assoc_opt "resource" pairs
+                  = Some (`String expected_resource) )
+            | _ -> check (label ^ ": PRM is JSON object") false ) ;
+            let redirect_uri = "https://client.example.com/callback" in
+            let client =
+              register_public_client fqdn_provider ~redirect_uri ()
+            in
+            let _, issued =
+              complete_auth_code_flow
+                fqdn_provider
+                ~client_id:client.client_id
+                ~redirect_uri
+                ~user_id:1
+                ~session_id:"sess-fqdn"
+                ~verifier:"verifier-fqdn-trailing-dot-0123456789abcdef012345"
+                ~grants:["mcp:read"]
+                ~scope_ids:None
+                ~resource:expected_resource
+                ()
+            in
+            let stored_resource = ref "" in
+            let stmt =
+              Sqlite3.prepare
+                fqdn_db
+                "SELECT resource FROM oauth_connections LIMIT 1"
+            in
+            ( match Sqlite3.step stmt with
+            | Sqlite3.Rc.ROW ->
+                stored_resource :=
+                  Sqlite3.Data.to_string_exn (Sqlite3.column stmt 0)
+            | _ -> () ) ;
+            ignore (Sqlite3.finalize stmt) ;
+            check
+              (label ^ ": stored connection resource matches pre-upgrade value")
+              (!stored_resource = expected_resource) ;
+            let refresh_token = Option.get issued.refresh_token in
+            fqdn_clock := !fqdn_clock + 60 ;
+            match
+              OAuth.exchange_token
+                fqdn_provider
+                { grant_type= "refresh_token"
+                ; client_id= client.client_id
+                ; client_secret= None
+                ; auth_method= "none"
+                ; code= None
+                ; redirect_uri= None
+                ; code_verifier= None
+                ; refresh_token= Some refresh_token
+                ; scope= None
+                ; resource= None }
+            with
+            | OAuth.Issued refreshed ->
+                check
+                  (label ^ ": refresh token succeeds without origin")
+                  (refreshed.access_token <> issued.access_token)
+            | _ ->
+                check (label ^ ": refresh token succeeds without origin") false )
+      in
+      check_fqdn_refresh
+        ~label:"trailing-dot FQDN"
+        ~base_url:"https://dg.example.com."
+        ~expected_resource:"https://dg.example.com./mcp" ;
+      check_fqdn_refresh
+        ~label:"trailing-dot FQDN with explicit :443"
+        ~base_url:"https://dg.example.com.:443"
+        ~expected_resource:"https://dg.example.com.:443/mcp" )
 
 let test_scope_ids_migration_and_transactional_reset () =
   let db, with_db = make_mem_db () in

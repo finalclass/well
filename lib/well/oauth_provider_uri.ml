@@ -96,15 +96,31 @@ open struct
         decoded = "." || decoded = ".." )
 
   let valid_hostname host =
-    let base =
-      if String.length host > 1 && String.ends_with ~suffix:"." host
-      then String.sub host 0 (String.length host - 1)
-      else host
-    in
+    host <> ""
+    && (not (String.contains host ' '))
+    && (not (String.starts_with ~prefix:"." host))
+    && not (String.ends_with ~suffix:"." host)
+
+  let valid_trailing_dot_hostname host =
+    String.length host > 1
+    && String.ends_with ~suffix:"." host
+    && valid_hostname (String.sub host 0 (String.length host - 1))
+
+  let is_valid_trailing_dot_origin base =
     base <> ""
-    && (not (String.contains base ' '))
-    && (not (String.starts_with ~prefix:"." base))
-    && not (String.ends_with ~suffix:"." base)
+    && String.length base <= max_uri_length
+    && (not (has_bad_chars base))
+    && (not (String.contains base '#'))
+    &&
+    match split_scheme base with
+    | None -> false
+    | Some (_, rest) -> (
+        let auth, path_query = split_authority_and_rest rest in
+        path_query = ""
+        &&
+        match parse_authority auth with
+        | Some (host, _) -> valid_trailing_dot_hostname host
+        | None -> false )
 
   let is_numeric_label s =
     let len = String.length s in
@@ -237,6 +253,7 @@ let normalize_origin raw =
   let base = String.trim raw |> strip_trailing_slash in
   match parse base with
   | Some u -> format_origin u
+  | None when is_valid_trailing_dot_origin base -> base
   | None -> ""
 
 let canonical_resource ~origin ~resource_path =
