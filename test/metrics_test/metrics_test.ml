@@ -119,7 +119,28 @@ let () =
                 |> to_equal_int 1;
               Well.Metrics.enable_service ~service:"MetricsOff";
               ignore (Well.Service.dispatch_by_name "MetricsOff" "ping" `Null `Null);
-              expect (count ()) |> to_equal_int 2)));
+              expect (count ()) |> to_equal_int 2);
+
+          it "records ok and error outcomes for local service calls" (fun () ->
+              Well.Metrics._reset ();
+              let value =
+                Well.Service.call_local ~service:"LocalProbe" ~rpc:"ok_op" (fun () -> 42)
+              in
+              expect value |> to_equal_int 42;
+              let raised =
+                try
+                  ignore
+                    (Well.Service.call_local ~service:"LocalProbe" ~rpc:"err_op"
+                       (fun () -> failwith "boom"));
+                  false
+                with Failure msg -> msg = "boom"
+              in
+              expect raised |> to_be_true;
+              let rows = Well.Metrics.service_summary ~minutes:60 in
+              let ok_row = find_service "ok_op" rows in
+              let err_row = find_service "err_op" rows in
+              expect (match ok_row with Some r -> r.ok | None -> 0) |> to_equal_int 1;
+              expect (match err_row with Some r -> r.err | None -> 0) |> to_equal_int 1)));
 
   let result = run ~source_file:__FILE__ () in
   if result.failed > 0 then exit 1;

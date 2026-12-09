@@ -118,6 +118,18 @@ let call_drut spec rpc ctx payload_text =
     Metrics.observe_service ~service:spec.dname ~rpc ~us:(elapsed_us t0) ~ok;
     result
 
+let call_local ~service ~rpc f =
+  if Metrics.service_disabled service then f ()
+  else
+    let t0 = Unix.gettimeofday () in
+    match f () with
+    | result ->
+        Metrics.observe_service ~service ~rpc ~us:(elapsed_us t0) ~ok:true;
+        result
+    | exception exn ->
+        Metrics.observe_service ~service ~rpc ~us:(elapsed_us t0) ~ok:false;
+        raise exn
+
 let result_ok = function
   | `Assoc fields ->
       (match List.assoc_opt "error" fields with
