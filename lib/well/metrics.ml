@@ -130,6 +130,7 @@ let mutes_loaded = ref false
 let last_flush = ref 0.
 let last_retain_minute = ref (-1)
 let flushing = ref false
+let bg_flusher_active = Atomic.make false
 
 let retention_days () = !_retention_days
 
@@ -282,6 +283,18 @@ let run stmt =
         busy_backoff attempt;
         loop (attempt + 1)
     | rc -> failwith ("metrics step: " ^ Sqlite3.Rc.to_string rc)
+  in
+  loop 0
+
+let step_row stmt =
+  let rec loop attempt =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW -> true
+    | Sqlite3.Rc.DONE -> false
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
+        busy_backoff attempt;
+        loop (attempt + 1)
+    | rc -> failwith ("metrics read: " ^ Sqlite3.Rc.to_string rc)
   in
   loop 0
 
@@ -537,6 +550,7 @@ let flush_now () =
   let http = Hashtbl.create 16 in
   let flow = Hashtbl.create 16 in
   let service = Hashtbl.create 16 in
+  let now_minute = minute_of (Unix.gettimeofday ()) in
   Mutex.lock mu;
   Hashtbl.iter (fun k v -> Hashtbl.add http k v) http_mem;
   Hashtbl.iter (fun k v -> Hashtbl.add flow k v) flow_mem;
@@ -544,20 +558,14 @@ let flush_now () =
   Hashtbl.clear http_mem;
   Hashtbl.clear flow_mem;
   Hashtbl.clear service_mem;
+  let should_retain = !last_retain_minute <> now_minute in
   Mutex.unlock mu;
   let pending =
     Hashtbl.length http + Hashtbl.length flow + Hashtbl.length service
   in
-  if pending = 0 then ()
+  if pending = 0 && not should_retain then ()
   else
     try
-      let now_minute = minute_of (Unix.gettimeofday ()) in
-      let should_retain =
-        Mutex.lock mu;
-        let due = !last_retain_minute <> now_minute in
-        Mutex.unlock mu;
-        due
-      in
       Db.with_well_db (fun db ->
           ensure db;
           with_transaction db (fun () ->
@@ -583,6 +591,12 @@ let flush_now () =
       merge_back http flow service;
       raise exn
 
+let try_flush () =
+  try flush_now ()
+  with exn ->
+    Log.log ~level:"warn" "metrics flush skipped on read: %s"
+      (Printexc.to_string exn)
+
 let retain_at ~now_minute =
   flush_now ();
   Db.with_well_db (fun db ->
@@ -592,20 +606,46 @@ let retain_at ~now_minute =
   last_retain_minute := now_minute;
   Mutex.unlock mu
 
+let start_background_flusher ~sw ~run_in_pool =
+  Atomic.set bg_flusher_active true;
+  Eio.Switch.on_release sw (fun () ->
+    Atomic.set bg_flusher_active false;
+    try flush_now () with _ -> ());
+  Eio.Fiber.fork ~sw (fun () ->
+    let flush_once () =
+      try run_in_pool flush_now
+      with
+      | Eio.Cancel.Cancelled _ as exn -> raise exn
+      | exn ->
+          Log.log ~level:"error" "metrics flush: %s" (Printexc.to_string exn)
+    in
+    let rec loop () =
+      Env.sleep 2.0;
+      match Drain.admit flush_once with
+      | None -> ()
+      | Some () -> loop ()
+    in
+    loop ())
+
 let maybe_flush () =
-  let now = Unix.gettimeofday () in
-  Mutex.lock mu;
-  let due = now -. !last_flush >= 2. && not !flushing in
-  if due then flushing := true;
-  Mutex.unlock mu;
-  if due then
-    Fun.protect
-      ~finally:(fun () ->
-        Mutex.lock mu;
-        flushing := false;
-        last_flush := Unix.gettimeofday ();
-        Mutex.unlock mu)
-      (fun () -> try flush_now () with exn -> Log.log ~level:"error" "metrics flush: %s" (Printexc.to_string exn))
+  if Atomic.get bg_flusher_active then ()
+  else
+    let now = Unix.gettimeofday () in
+    Mutex.lock mu;
+    let due = now -. !last_flush >= 2. && not !flushing in
+    if due then flushing := true;
+    Mutex.unlock mu;
+    if due then
+      Fun.protect
+        ~finally:(fun () ->
+          Mutex.lock mu;
+          flushing := false;
+          last_flush := Unix.gettimeofday ();
+          Mutex.unlock mu)
+        (fun () ->
+          try flush_now ()
+          with exn ->
+            Log.log ~level:"error" "metrics flush: %s" (Printexc.to_string exn))
 
 let touch_agg table key f =
   Mutex.lock mu;
@@ -822,7 +862,7 @@ let hour_range ~from_minute ~to_minute =
     (from_hour, end_h)
 
 let http_summary_range ~from_minute ~to_minute =
-  flush_now ();
+  try_flush ();
   if from_minute > to_minute then []
   else
     let from_hour, to_hour = hour_range ~from_minute ~to_minute in
@@ -852,28 +892,23 @@ let http_summary_range ~from_minute ~to_minute =
             bind_int stmt 2 to_minute;
             bind_int stmt 3 from_hour;
             bind_int stmt 4 to_hour;
-            let rec loop () =
-              match Sqlite3.step stmt with
-              | Sqlite3.Rc.ROW ->
-                  let count = column_int stmt 3 in
-                  let buckets = read_buckets stmt 9 in
-                  let mean, p95 = row_times count (column_int stmt 4) buckets in
-                  acc :=
-                    { class_ = column_text stmt 0
-                    ; meth = column_text stmt 1
-                    ; route = column_text stmt 2
-                    ; count
-                    ; mean_us = mean
-                    ; p95_us = p95
-                    ; c2xx = column_int stmt 5
-                    ; c4xx = column_int stmt 6
-                    ; c5xx = column_int stmt 7
-                    ; cother = column_int stmt 8 }
-                    :: !acc;
-                  loop ()
-              | _ -> ()
-            in
-            loop ());
+            while step_row stmt do
+              let count = column_int stmt 3 in
+              let buckets = read_buckets stmt 9 in
+              let mean, p95 = row_times count (column_int stmt 4) buckets in
+              acc :=
+                { class_ = column_text stmt 0
+                ; meth = column_text stmt 1
+                ; route = column_text stmt 2
+                ; count
+                ; mean_us = mean
+                ; p95_us = p95
+                ; c2xx = column_int stmt 5
+                ; c4xx = column_int stmt 6
+                ; c5xx = column_int stmt 7
+                ; cother = column_int stmt 8 }
+                :: !acc
+            done);
         List.sort
           (fun (a : http_row) (b : http_row) ->
             match compare b.count a.count with
@@ -886,7 +921,7 @@ let http_summary ~minutes =
   http_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
 
 let flow_summary_range ~from_minute ~to_minute =
-  flush_now ();
+  try_flush ();
   if from_minute > to_minute then []
   else
     let from_hour, to_hour = hour_range ~from_minute ~to_minute in
@@ -910,18 +945,13 @@ let flow_summary_range ~from_minute ~to_minute =
             bind_int stmt 2 to_minute;
             bind_int stmt 3 from_hour;
             bind_int stmt 4 to_hour;
-            let rec loop () =
-              match Sqlite3.step stmt with
-              | Sqlite3.Rc.ROW ->
-                  acc :=
-                    { from_route = column_text stmt 0
-                    ; to_route = column_text stmt 1
-                    ; count = column_int stmt 2 }
-                    :: !acc;
-                  loop ()
-              | _ -> ()
-            in
-            loop ());
+            while step_row stmt do
+              acc :=
+                { from_route = column_text stmt 0
+                ; to_route = column_text stmt 1
+                ; count = column_int stmt 2 }
+                :: !acc
+            done);
         List.sort
           (fun (a : flow_row) (b : flow_row) ->
             match compare b.count a.count with
@@ -934,7 +964,7 @@ let flow_summary ~minutes =
   flow_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
 
 let service_summary_range ~from_minute ~to_minute =
-  flush_now ();
+  try_flush ();
   if from_minute > to_minute then []
   else
     let from_hour, to_hour = hour_range ~from_minute ~to_minute in
@@ -961,25 +991,20 @@ let service_summary_range ~from_minute ~to_minute =
             bind_int stmt 2 to_minute;
             bind_int stmt 3 from_hour;
             bind_int stmt 4 to_hour;
-            let rec loop () =
-              match Sqlite3.step stmt with
-              | Sqlite3.Rc.ROW ->
-                  let count = column_int stmt 2 in
-                  let buckets = read_buckets stmt 6 in
-                  let mean, p95 = row_times count (column_int stmt 3) buckets in
-                  acc :=
-                    { service = column_text stmt 0
-                    ; rpc = column_text stmt 1
-                    ; count
-                    ; mean_us = mean
-                    ; p95_us = p95
-                    ; ok = column_int stmt 4
-                    ; err = column_int stmt 5 }
-                    :: !acc;
-                  loop ()
-              | _ -> ()
-            in
-            loop ());
+            while step_row stmt do
+              let count = column_int stmt 2 in
+              let buckets = read_buckets stmt 6 in
+              let mean, p95 = row_times count (column_int stmt 3) buckets in
+              acc :=
+                { service = column_text stmt 0
+                ; rpc = column_text stmt 1
+                ; count
+                ; mean_us = mean
+                ; p95_us = p95
+                ; ok = column_int stmt 4
+                ; err = column_int stmt 5 }
+                :: !acc
+            done);
         List.sort
           (fun (a : service_row) (b : service_row) ->
             match compare (a.service, a.rpc) (b.service, b.rpc) with
@@ -992,7 +1017,7 @@ let service_summary ~minutes =
   service_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
 
 let history_bounds () =
-  flush_now ();
+  try_flush ();
   Db.with_well_db (fun db ->
       ensure db;
       let update_min acc v =
@@ -1007,12 +1032,11 @@ let history_bounds () =
       in
       let read_opt_int sql =
         with_stmt db sql (fun stmt ->
-            match Sqlite3.step stmt with
-            | Sqlite3.Rc.ROW -> (
-                match Sqlite3.column stmt 0 with
-                | Sqlite3.Data.INT n -> Some (Int64.to_int n)
-                | _ -> None)
-            | _ -> None)
+            if step_row stmt then
+              match Sqlite3.column stmt 0 with
+              | Sqlite3.Data.INT n -> Some (Int64.to_int n)
+              | _ -> None
+            else None)
       in
       let min_queries =
         [ ("SELECT MIN(minute) FROM well_http_minute", fun x -> x)

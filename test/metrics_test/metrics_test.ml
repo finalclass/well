@@ -397,7 +397,49 @@ let () =
                         Well.Db.with_well_db (fun db ->
                           ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000"))
                       done;
-                      expect raised_on_busy |> to_be_true)));
+                      expect raised_on_busy |> to_be_true;
+                      Well.Metrics.observe_http ~class_:"app" ~meth:"GET" ~route:"/wal-read"
+                        ~status:200 ~us:500;
+                      Well.Metrics.flush_now ();
+                      Well.Metrics.observe_http ~class_:"app" ~meth:"GET" ~route:"/wal-buffered"
+                        ~status:200 ~us:500;
+                      for _ = 1 to 4 do
+                        Well.Db.with_well_db (fun db ->
+                          ignore (Sqlite3.exec db "PRAGMA busy_timeout=1"))
+                      done;
+                      let rc2 = Sqlite3.exec ext_db "BEGIN IMMEDIATE" in
+                      expect (rc2 = Sqlite3.Rc.OK) |> to_be_true;
+                      ignore
+                        (Sqlite3.exec ext_db
+                           "INSERT OR REPLACE INTO _well_sessions (session_id, key, value, updated_at) VALUES ('ext3', 'k', '3', 0.0)");
+                      let during_lock = Well.Metrics.http_summary ~minutes:60 in
+                      ignore (Sqlite3.exec ext_db "ROLLBACK");
+                      for _ = 1 to 4 do
+                        Well.Db.with_well_db (fun db ->
+                          ignore (Sqlite3.exec db "PRAGMA busy_timeout=2000"))
+                      done;
+                      expect
+                        (match find_http "GET" "/wal-read" during_lock with
+                         | Some r -> r.count >= 1
+                         | None -> false)
+                      |> to_be_true;
+                      let after_lock = Well.Metrics.http_summary ~minutes:60 in
+                      expect
+                        (match find_http "GET" "/wal-buffered" after_lock with
+                         | Some r -> r.count = 1
+                         | None -> false)
+                      |> to_be_true)));
+
+          it "runs retention in flush_now even when pending memory aggregates are empty" (fun () ->
+              Well.Metrics._reset ();
+              let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
+              let old_min = ((now_minute - (16 * 1440)) / 60 * 60) + 5 in
+              insert_http_min ~minute:old_min ~route:"/stale" ~count:3 ~sum_us:3000
+                ~c2xx:3 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+              expect (count_rows "well_http_minute") |> to_equal_int 1;
+              Well.Metrics.flush_now ();
+              expect (count_rows "well_http_minute") |> to_equal_int 0;
+              expect (count_rows "well_http_hour") |> to_equal_int 0);
 
           it "splits week-over-week on a common full-hour boundary without bleeding across weeks" (fun () ->
               Well.Metrics._reset ();

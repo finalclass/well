@@ -338,7 +338,7 @@ let memory_mode = ref false
 let _init_conn db =
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
   ignore (Sqlite3.exec db "PRAGMA synchronous=NORMAL");
-  ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000")
+  ignore (Sqlite3.exec db "PRAGMA busy_timeout=2000")
 
 let _db_open ?(uri = false) filename =
   Sqlite3.db_open ~uri ~mutex:`FULL filename
@@ -627,7 +627,7 @@ let backup path =
 let with_test_db f =
   let db = _db_open ":memory:" in
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
-  ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000");
+  ignore (Sqlite3.exec db "PRAGMA busy_timeout=2000");
   migrate_tables db !registered_tables;
   Fun.protect
     ~finally:(fun () -> ignore (Sqlite3.db_close db))
