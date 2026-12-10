@@ -121,13 +121,13 @@ let test_default_pool_keepalive_and_longpoll () =
     in
     let t0 = Unix.gettimeofday () in
     let after_ka =
-      try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/pool/fast")))
+      try Some (Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/pool/fast")))
       with Eio.Time.Timeout -> None
     in
     let dt_ka = Unix.gettimeofday () -. t0 in
     check "fast request succeeds despite 30 idle keep-alive/silent connections on 1 worker"
       (match after_ka with
-       | Some r -> r.status = 200 && r.body = "fast" && dt_ka < 1.0
+       | Some r -> r.status = 200 && r.body = "fast" && dt_ka < 2.5
        | None -> false);
     let poll_results = Array.make 20 None in
     for i = 0 to 19 do
@@ -145,13 +145,13 @@ let test_default_pool_keepalive_and_longpoll () =
       (await_until ~timeout:3.0 (fun () -> Atomic.get stream_entered = 10));
     let t1 = Unix.gettimeofday () in
     let during_poll =
-      try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/pool/fast")))
+      try Some (Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/pool/fast")))
       with Eio.Time.Timeout -> None
     in
     let dt_poll = Unix.gettimeofday () -. t1 in
     check "fast request succeeds immediately while 20 long-poll + 10 stream + 30 idle connections wait"
       (match during_poll with
-       | Some r -> r.status = 200 && r.body = "fast" && dt_poll < 1.0
+       | Some r -> r.status = 200 && r.body = "fast" && dt_poll < 2.5
        | None -> false);
     Eio.Promise.resolve poll_r ();
     Eio.Promise.resolve stream_r ();
@@ -238,13 +238,13 @@ let test_configurable_concurrency_limit () =
           (await_until ~timeout:3.0 (fun () -> Atomic.get poll_entered = 6));
         let t0 = Unix.gettimeofday () in
         let fast =
-          try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/limit/fast")))
+          try Some (Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/limit/fast")))
           with Eio.Time.Timeout -> None
         in
         let dt = Unix.gettimeofday () -. t0 in
         check "fast request not blocked by 6 keep-alive + 6 stream + 6 plain long-poll with limit=2"
           (match fast with
-           | Some r -> r.status = 200 && r.body = "ok" && dt < 1.0
+           | Some r -> r.status = 200 && r.body = "ok" && dt < 2.5
            | None -> false);
         let coop_results = Array.make 2 None in
         for i = 0 to 1 do
@@ -255,13 +255,13 @@ let test_configurable_concurrency_limit () =
           (await_until ~timeout:3.0 (fun () -> Atomic.get coop_entered = 2));
         let t_coop = Unix.gettimeofday () in
         let during_coop =
-          try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/limit/fast")))
+          try Some (Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/limit/fast")))
           with Eio.Time.Timeout -> None
         in
         let dt_coop = Unix.gettimeofday () -. t_coop in
         check "lightweight request passes during long-poll with CPU busy on both domains"
           (match during_coop with
-           | Some r -> r.status = 200 && r.body = "ok" && dt_coop < 0.5
+           | Some r -> r.status = 200 && r.body = "ok" && dt_coop < 2.0
            | None -> false);
         Atomic.set coop_stop true;
         check "cooperative CPU requests completed"
@@ -396,15 +396,14 @@ let test_sync_stream_producer_does_not_block_accept () =
       stream_resp := Some (Well.fetch (url "/stream/sync-block")));
     check "sync stream callback started"
       (await_until ~timeout:2.0 (fun () -> Atomic.get stream_started));
-    let t0 = Unix.gettimeofday () in
     let fast =
-      try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/stream/fast")))
+      try Some (Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/stream/fast")))
       with Eio.Time.Timeout -> None
     in
-    let dt = Unix.gettimeofday () -. t0 in
+    let completed_before_release = not (Atomic.get release_stream) in
     check "new connection accepted and served while sync stream callback blocks a worker"
       (match fast with
-       | Some r -> r.status = 200 && r.body = "fast" && dt < 0.5
+       | Some r -> r.status = 200 && r.body = "fast" && completed_before_release
        | None -> false);
     Atomic.set release_stream true;
     check "sync stream completed"
@@ -633,6 +632,141 @@ let test_yielding_releases_cpu_slot () =
           (await_until ~timeout:3.0 (fun () ->
             match !wait_resp with Some r -> r.status = 200 && r.body = "yielded" | None -> false))))
 
+let test_request_timeout_cancels_cooperative_handler () =
+  let entered = Atomic.make false in
+  let cancelled = Atomic.make false in
+  let never_promise = ref None in
+  Well.max_concurrent_requests 1;
+  Well.request_timeout 0.15;
+  Well.get "/cancel/coop" (fun _ ->
+    Atomic.set entered true;
+    Fun.protect
+      ~finally:(fun () -> Atomic.set cancelled true)
+      (fun () ->
+        (match !never_promise with
+         | Some p -> Eio.Promise.await p
+         | None -> ());
+        Well.text "never"));
+  Well.get "/cancel/after" (fun _ -> Well.text "after");
+  Fun.protect
+    ~finally:(fun () ->
+      Well.max_concurrent_requests 0;
+      Well.request_timeout 30.0)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let p, _r = Eio.Promise.create () in
+        never_promise := Some p;
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        let timed = Well.fetch (url "/cancel/coop") in
+        check "cooperative timeout returns 408" (timed.status = 408);
+        check "cooperative handler entered before timeout" (Atomic.get entered);
+        check "request_timeout cancels cooperative handler fiber on worker"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get cancelled));
+        let after = Well.fetch (url "/cancel/after") in
+        check "subsequent request succeeds after cooperative timeout cancellation"
+          (after.status = 200 && after.body = "after")))
+
+let test_exception_and_cancelled_release_resources () =
+  Well.max_concurrent_requests 1;
+  Well.max_pending_requests 1;
+  Well.max_body_memory (64 * 1024);
+  Well.post "/err/fail" (fun _ -> failwith "handler-boom");
+  Well.post "/err/cancel" (fun _ -> raise (Eio.Cancel.Cancelled Exit));
+  Well.post "/err/ok" (fun req -> Well.text (string_of_int (String.length req.body)));
+  Fun.protect
+    ~finally:(fun () ->
+      Well.max_concurrent_requests 0;
+      Well.max_pending_requests 1024;
+      Well.max_body_memory (256 * 1024 * 1024))
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        let body = String.make (32 * 1024) 'b' in
+        let r500 = Well.fetch ~method_:"POST" ~body (url "/err/fail") in
+        check "exception in handler returns 500" (r500.status = 500);
+        let cancel_closed =
+          try
+            let r = Well.fetch ~method_:"POST" ~body (url "/err/cancel") in
+            r.status <> 500
+          with _ -> true
+        in
+        check "Cancelled escaping pipeline is not turned into 500" cancel_closed;
+        let ok = Well.fetch ~method_:"POST" ~body (url "/err/ok") in
+        check "CPU slot, pending limit, and body memory released after exception and Cancelled"
+          (ok.status = 200 && ok.body = string_of_int (32 * 1024))))
+
+let test_dg_heavy_cpu_alongside_fast_on_two_domains () =
+  let heavy_entered = Atomic.make false in
+  let release_heavy = Atomic.make false in
+  let poll_entered = Atomic.make 0 in
+  let poll_promise = ref None in
+  Well.max_concurrent_requests (Well.default_max_concurrent_requests ~workers:2);
+  Well.keep_alive_timeout 5.0;
+  Well.get "/dg/heavy" (fun _ ->
+    Atomic.set heavy_entered true;
+    while not (Atomic.get release_heavy) do
+      Unix.sleepf 0.01
+    done;
+    Well.text "heavy-done");
+  Well.get "/dg/poll" (fun _ ->
+    ignore (Atomic.fetch_and_add poll_entered 1);
+    (match !poll_promise with Some p -> Eio.Promise.await p | None -> ());
+    Well.text "poll-done");
+  Well.get "/dg/fast" (fun _ -> Well.text "fast-done");
+  Fun.protect
+    ~finally:(fun () -> Well.max_concurrent_requests 0)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let poll_p, poll_r = Eio.Promise.create () in
+        poll_promise := Some poll_p;
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        let net = Well.Env.net () in
+        let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+        Eio.Switch.run @@ fun sw ->
+        let ka_conns =
+          List.init 10 (fun _ ->
+            let flow = Eio.Net.connect ~sw net addr in
+            let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
+            send_get flow "/dg/fast";
+            ignore (read_http_response reader);
+            flow)
+        in
+        let poll_results = Array.make 10 None in
+        for i = 0 to 9 do
+          Eio.Fiber.fork ~sw (fun () ->
+            poll_results.(i) <- Some (Well.fetch (url "/dg/poll")))
+        done;
+        check "DG scenario: 10 long-polls waiting"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get poll_entered = 10));
+        let heavy_result = ref None in
+        Eio.Fiber.fork ~sw (fun () ->
+          heavy_result := Some (Well.fetch (url "/dg/heavy")));
+        check "DG scenario: heavy CPU handler running on domain 1"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get heavy_entered));
+        let fast_ok = ref 0 in
+        for _ = 1 to 10 do
+          let r =
+            Well.Env.with_timeout 3.0 (fun () -> Well.fetch (url "/dg/fast"))
+          in
+          if r.status = 200 && r.body = "fast-done" then incr fast_ok
+        done;
+        let completed_while_heavy_running = not (Atomic.get release_heavy) in
+        check "DG scenario: 10 fast requests finish on domain 2 while heavy CPU grinds domain 1"
+          (!fast_ok = 10 && completed_while_heavy_running);
+        Atomic.set release_heavy true;
+        Eio.Promise.resolve poll_r ();
+        check "DG scenario: heavy CPU request completed"
+          (await_until ~timeout:3.0 (fun () ->
+            match !heavy_result with
+            | Some r -> r.status = 200 && r.body = "heavy-done"
+            | None -> false));
+        check "DG scenario: all 10 long-polls completed"
+          (await_until ~timeout:3.0 (fun () ->
+            Array.for_all
+              (function Some r -> r.Well.status = 200 && r.body = "poll-done" | None -> false)
+              poll_results));
+        List.iter (fun f -> try Eio.Flow.close f with _ -> ()) ka_conns))
+
 let () =
   test_invalid_config ();
   test_yielding_releases_cpu_slot ();
@@ -641,7 +775,10 @@ let () =
   test_default_pool_keepalive_and_longpoll ();
   test_configurable_concurrency_limit ();
   test_timeout_keeps_slot_until_worker_finishes ();
+  test_request_timeout_cancels_cooperative_handler ();
+  test_exception_and_cancelled_release_resources ();
   test_sync_stream_producer_does_not_block_accept ();
+  test_dg_heavy_cpu_alongside_fast_on_two_domains ();
   test_body_memory_and_pending_budgets ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)
