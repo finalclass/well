@@ -598,11 +598,9 @@ let _max_requests_per_connection = ref 1_000
 let _max_concurrent_requests =
   ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
 let _max_body_memory =
-  ref
-    (max 1
-       (Config.get_int ~default:(256 * 1024 * 1024) "well.max_body_memory"))
+  ref (max 0 (Config.get_int ~default:0 "well.max_body_memory"))
 let _max_pending_requests =
-  ref (max 1 (Config.get_int ~default:1024 "well.max_pending_requests"))
+  ref (max 0 (Config.get_int ~default:0 "well.max_pending_requests"))
 let _body_memory_used = Atomic.make 0
 let _pending_requests = Atomic.make 0
 
@@ -623,11 +621,11 @@ let max_concurrent_requests n =
   _max_concurrent_requests := n
 
 let max_body_memory n =
-  if n < 1 then invalid_arg "Well.max_body_memory: must be positive";
+  if n < 0 then invalid_arg "Well.max_body_memory: must be non-negative";
   _max_body_memory := n
 
 let max_pending_requests n =
-  if n < 1 then invalid_arg "Well.max_pending_requests: must be positive";
+  if n < 0 then invalid_arg "Well.max_pending_requests: must be non-negative";
   _max_pending_requests := n
 
 let try_reserve_counter counter ~limit amount =
@@ -682,6 +680,10 @@ let conn_release ip =
 
 let _pending_every : (string * float * bool * (unit -> unit)) list ref = ref []
 
+(** Run a function periodically on a background fiber on the main domain.
+    Pass [~in_pool:true] to execute each tick on the worker pool instead;
+    callbacks using [~in_pool:true] must not touch unsynchronized main-domain
+    state ([ref], [Hashtbl], non-thread-safe [Lazy]) or call [Well.Service.cast]. *)
 let every ?(in_pool = false) ~name ~sleep fn =
   _pending_every := (name, sleep, in_pool, fn) :: !_pending_every
 
@@ -937,17 +939,20 @@ let _http_reader_max_size = 128 * 1024
 
 let reserve_body_budget body_reserved n =
   let limit = !_max_body_memory in
-  let next_total = !body_reserved + n in
-  let headroom =
-    if limit >= 1024 * 1024 then min (4 * 1024 * 1024) (limit / 8)
-    else 0
-  in
-  let effective_limit =
-    if next_total <= 16 * 1024 then limit + headroom else limit
-  in
-  if not (try_reserve_counter _body_memory_used ~limit:effective_limit n) then
-    raise Body_budget_exceeded;
-  body_reserved := next_total
+  if limit <= 0 then ()
+  else begin
+    let next_total = !body_reserved + n in
+    let headroom =
+      if limit >= 1024 * 1024 then min (4 * 1024 * 1024) (limit / 8)
+      else 0
+    in
+    let effective_limit =
+      if next_total <= 16 * 1024 then limit + headroom else limit
+    in
+    if not (try_reserve_counter _body_memory_used ~limit:effective_limit n) then
+      raise Body_budget_exceeded;
+    body_reserved := next_total
+  end
 
 let handle_connection_with ~dispatcher flow _addr =
   enable_tcp_nodelay flow;
@@ -1090,7 +1095,9 @@ let handle_connection_with ~dispatcher flow _addr =
   in
   let handle_http_request ~flow_claimed meth path hdrs query_params =
       let t0 = Unix.gettimeofday () in
-      if not (try_reserve_counter _pending_requests ~limit:!_max_pending_requests 1) then
+      let pending_limit = !_max_pending_requests in
+      let pending_reserved = pending_limit > 0 in
+      if pending_reserved && not (try_reserve_counter _pending_requests ~limit:pending_limit 1) then
         raise Body_budget_exceeded;
       let body_reserved = ref 0 in
       let released = Atomic.make false in
@@ -1098,7 +1105,7 @@ let handle_connection_with ~dispatcher flow _addr =
         if Atomic.compare_and_set released false true then begin
           let bytes = !body_reserved in
           if bytes > 0 then release_counter _body_memory_used bytes;
-          release_counter _pending_requests 1
+          if pending_reserved then release_counter _pending_requests 1
         end
       in
       let ownership_transferred = ref false in
@@ -1373,7 +1380,11 @@ let handle_connection_with ~dispatcher flow _addr =
           else
             let ka = not wants_close && not (Drain.requested ()) in
             (try
-               write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
+               if req_timeout > 0.0 then
+                 _with_ka_timeout req_timeout (fun () ->
+                   write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved)
+               else
+                 write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
                if ka then `KeepAlive else `Close
              with Invalid_header msg -> send_invalid_header_error msg))
   in

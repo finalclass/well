@@ -18,7 +18,10 @@ let read_line_crlf reader =
   else line
 
 let parse_request_line reader =
-  let line = read_line_crlf reader in
+  let line =
+    try read_line_crlf reader
+    with Eio.Buf_read.Buffer_limit_exceeded -> raise Headers_too_large
+  in
   match String.split_on_char ' ' line with
   | [ meth; path; _version ] -> (meth, path)
   | _ -> ("GET", "/")
@@ -28,7 +31,10 @@ let _max_header_bytes = 64 * 1024
 
 let parse_headers reader =
   let rec go acc count total_bytes =
-    let line = read_line_crlf reader in
+    let line =
+      try read_line_crlf reader
+      with Eio.Buf_read.Buffer_limit_exceeded -> raise Headers_too_large
+    in
     if line = "" then List.rev acc
     else
       let total_bytes = total_bytes + String.length line + 2 in

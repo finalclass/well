@@ -1095,7 +1095,11 @@ Well.every ~name:"kicker" ~sleep:5.0 (fun () ->
 )
 ```
 
-Register before `Well.run` (like routes). Each task runs in its own EIO fiber.
+Register before `Well.run` (like routes). Each task runs in its own EIO fiber on
+the main domain by default. Pass `~in_pool:true` to opt into running each tick
+on the worker pool; **warning:** callbacks with `~in_pool:true` run on worker
+domains and must not touch unsynchronized main-domain state (`ref`, `Hashtbl`,
+non-thread-safe `Lazy`) or call `Well.Service.cast`.
 
 ### Graceful Shutdown
 

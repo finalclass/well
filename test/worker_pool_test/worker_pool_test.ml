@@ -450,20 +450,20 @@ let post_status ~net ~port ~path ~body =
 
 let test_body_memory_and_pending_budgets () =
   let bad_body_mem =
-    try Well.max_body_memory 0; false with Invalid_argument _ -> true
+    try Well.max_body_memory (-1); false with Invalid_argument _ -> true
   in
   let bad_pending =
-    try Well.max_pending_requests 0; false with Invalid_argument _ -> true
+    try Well.max_pending_requests (-1); false with Invalid_argument _ -> true
   in
-  check "non-positive max_body_memory raises Invalid_argument" bad_body_mem;
-  check "non-positive max_pending_requests raises Invalid_argument" bad_pending;
+  check "negative max_body_memory raises Invalid_argument" bad_body_mem;
+  check "negative max_pending_requests raises Invalid_argument" bad_pending;
   let upload_entered = Atomic.make 0 in
   let upload_promise = ref None in
   let pending_entered = Atomic.make 0 in
   let pending_promise = ref None in
   Well.max_body_size (128 * 1024);
-  Well.max_body_memory (128 * 1024);
-  Well.max_pending_requests 1024;
+  Well.max_body_memory 0;
+  Well.max_pending_requests 0;
   Well.post "/budget/upload" (fun req ->
     ignore (Atomic.fetch_and_add upload_entered 1);
     (match !upload_promise with Some p -> Eio.Promise.await p | None -> ());
@@ -475,19 +475,33 @@ let test_body_memory_and_pending_budgets () =
   Fun.protect
     ~finally:(fun () ->
       Well.max_body_size (10 * 1024 * 1024);
-      Well.max_body_memory (256 * 1024 * 1024);
-      Well.max_pending_requests 1024)
+      Well.max_body_memory 0;
+      Well.max_pending_requests 0)
     (fun () ->
       run_with_server ~workers:2 (fun port ->
-        let up_p, up_r = Eio.Promise.create () in
-        let pend_p, pend_r = Eio.Promise.create () in
-        upload_promise := Some up_p;
-        pending_promise := Some pend_p;
         let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
         let net = Well.Env.net () in
         let payload = String.make (64 * 1024) 'x' in
         let too_large = String.make (129 * 1024) 'z' in
         Eio.Switch.run @@ fun sw ->
+        let default_ok =
+          Array.init 3 (fun _ ->
+            Eio.Fiber.fork_promise ~sw (fun () ->
+              Well.fetch ~method_:"POST" ~body:payload (url "/budget/upload")))
+        in
+        check "default max_body_memory=0 and max_pending_requests=0 allow concurrent uploads without 503"
+          (Array.for_all
+             (fun p ->
+               match Eio.Promise.await_exn p with
+               | r -> r.Well.status = 200 && r.body = string_of_int (64 * 1024))
+             default_ok);
+        Atomic.set upload_entered 0;
+        Well.max_body_memory (128 * 1024);
+        Well.max_pending_requests 1024;
+        let up_p, up_r = Eio.Promise.create () in
+        let pend_p, pend_r = Eio.Promise.create () in
+        upload_promise := Some up_p;
+        pending_promise := Some pend_p;
         let st413 = post_status ~net ~port ~path:"/budget/upload" ~body:too_large in
         check "single oversized upload still returns 413"
           (st413 = "HTTP/1.1 413 Payload Too Large");
@@ -560,8 +574,8 @@ let test_large_multipart_uploads_and_incremental_budget () =
   Fun.protect
     ~finally:(fun () ->
       Well.max_body_size (10 * mib);
-      Well.max_body_memory (256 * mib);
-      Well.max_pending_requests 1024)
+      Well.max_body_memory 0;
+      Well.max_pending_requests 0)
     (fun () ->
       run_with_server ~workers:2 (fun port ->
         let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
@@ -922,8 +936,8 @@ let test_exception_and_cancelled_release_resources () =
   Fun.protect
     ~finally:(fun () ->
       Well.max_concurrent_requests 0;
-      Well.max_pending_requests 1024;
-      Well.max_body_memory (256 * 1024 * 1024))
+      Well.max_pending_requests 0;
+      Well.max_body_memory 0)
     (fun () ->
       run_with_server ~workers:2 (fun port ->
         let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
@@ -1013,6 +1027,50 @@ let test_dg_heavy_cpu_alongside_fast_on_two_domains () =
               poll_results));
         List.iter (fun f -> try Eio.Flow.close f with _ -> ()) ka_conns))
 
+let test_write_timeout_and_oversized_header_431 () =
+  let big_reply = String.make (16 * 1024 * 1024) 'R' in
+  Well.request_timeout 0.25;
+  Well.get "/reg/ok" (fun _ -> Well.text "ok");
+  Well.get "/reg/big-reply" (fun _ -> Well.text big_reply);
+  Fun.protect
+    ~finally:(fun () -> Well.request_timeout 30.0)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let net = Well.Env.net () in
+        let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+        let raw_status req =
+          Eio.Switch.run @@ fun sw ->
+          let flow = Eio.Net.connect ~sw net addr in
+          (try Eio.Flow.copy_string req flow with Eio.Io _ -> ());
+          let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
+          let line = Eio.Buf_read.line reader in
+          let n = String.length line in
+          if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1) else line
+        in
+        let long_req_line =
+          Printf.sprintf "GET /%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            (String.make (150 * 1024) 'a')
+        in
+        check "request line > 128 KiB returns 431 instead of closing abruptly"
+          (raw_status long_req_line = "HTTP/1.1 431 Request Header Fields Too Large");
+        let long_header =
+          Printf.sprintf "GET /reg/ok HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: %s\r\n\r\n"
+            (String.make (150 * 1024) 'b')
+        in
+        check "single header line > 128 KiB returns 431 instead of closing abruptly"
+          (raw_status long_header = "HTTP/1.1 431 Request Header Fields Too Large");
+        let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+        Fun.protect
+          ~finally:(fun () -> try Unix.close sock with _ -> ())
+          (fun () ->
+            Unix.setsockopt_int sock Unix.SO_RCVBUF 4096;
+            Unix.connect sock (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+            let req = "GET /reg/big-reply HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" in
+            ignore (Unix.write_substring sock req 0 (String.length req));
+            check "server closes stalled buffered response write after request_timeout"
+              (await_until ~timeout:2.0 (fun () ->
+                Atomic.get Well.Telemetry.active_connections = 0)))))
+
 let () =
   test_invalid_config ();
   test_yielding_sleep_fiber_both_and_stream_slots ();
@@ -1027,5 +1085,6 @@ let () =
   test_dg_heavy_cpu_alongside_fast_on_two_domains ();
   test_body_memory_and_pending_budgets ();
   test_large_multipart_uploads_and_incremental_budget ();
+  test_write_timeout_and_oversized_header_431 ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)

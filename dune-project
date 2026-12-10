@@ -27,7 +27,7 @@
   menhir
   menhirLib
   merlin-extend
-  (eio (and (>= 1.0) (< 2.0)))
+  (eio (and (>= 1.6) (< 1.7)))
   eio_main
   yojson
   sqlite3

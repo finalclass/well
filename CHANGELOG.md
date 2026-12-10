@@ -9,15 +9,18 @@
   blocking handlers stall accept or keep-alive I/O; TLS connections execute on
   worker pool domains so handshake and record crypto scale across workers.
   `Well.every` continues to run on the main domain by default (opt in to worker
-  pool execution with `~in_pool:true`). `Well.max_concurrent_requests`
-  (`well.max_concurrent_requests`) defaults to `0` (disabled, matching previous
-  behavior) and is strictly opt-in; when enabled, active CPU slots are bound to
-  the request fiber, release automatically across Eio suspension, timers, and
-  I/O (or explicitly via `Well.yielding`), and exclude `Well.stream` writes.
-  Request admission is bounded incrementally as body chunks are read by
-  `Well.max_body_memory` (default `256 MiB`, with additive headroom for
-  `<= 16 KiB` requests so single requests up to the full limit still succeed)
-  and `Well.max_pending_requests` (default `1024`), returning `503 Service
+  pool execution with `~in_pool:true`; warning: callbacks using `~in_pool:true`
+  run on worker domains and must not touch unsynchronized main-domain state
+  such as `ref`/`Hashtbl`/non-thread-safe `Lazy` or call `Well.Service.cast`).
+  `Well.max_concurrent_requests` (`well.max_concurrent_requests`) defaults to
+  `0` (disabled, matching previous behavior) and is strictly opt-in; when
+  enabled, active CPU slots are bound to the request fiber, release
+  automatically across Eio suspension, timers, and I/O (or explicitly via
+  `Well.yielding`), and exclude `Well.stream` writes. Opt-in request admission
+  limits `Well.max_body_memory` (`well.max_body_memory`, default `0` =
+  unlimited; incremental chunk reservation with additive headroom for
+  `<= 16 KiB` requests when enabled) and `Well.max_pending_requests`
+  (`well.max_pending_requests`, default `0` = unlimited) return `503 Service
   Unavailable` with `Retry-After: 1` and `Connection: close` when exhausted.
 - **14-day CAP metrics retention with hourly rollup and resilient `well.sqlite` contention handling.**
   `Well.Metrics` retains minute-level aggregates for ~25 hours and atomically
