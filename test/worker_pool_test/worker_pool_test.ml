@@ -252,8 +252,42 @@ let test_configurable_concurrency_limit () =
             Array.for_all (function Some r -> r.Well.status = 200 && r.body = "done" | None -> false) stream_results));
         List.iter (fun f -> try Eio.Flow.close f with _ -> ()) ka_conns))
 
+let test_fiber_isolated_request_id () =
+  Well.max_concurrent_requests 0;
+  Well.get "/rid/slow" (fun _ ->
+    let before = Well.Middleware.current_request_id () in
+    Well.Env.sleep 0.08;
+    let after = Well.Middleware.current_request_id () in
+    Well.text
+      (Printf.sprintf "%s:%s"
+         (Option.value before ~default:"none")
+         (Option.value after ~default:"none")));
+  Well.get "/rid/fast" (fun _ ->
+    let rid = Option.value (Well.Middleware.current_request_id ()) ~default:"none" in
+    Well.text rid);
+  run_with_server ~workers:1 (fun port ->
+    let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+    Eio.Switch.run @@ fun sw ->
+    let slow_resp = ref None in
+    Eio.Fiber.fork ~sw (fun () ->
+      slow_resp :=
+        Some (Well.fetch ~headers:[("X-Request-ID", "rid-alpha")] (url "/rid/slow")));
+    Well.Env.sleep 0.02;
+    let fast_resp =
+      Well.fetch ~headers:[("X-Request-ID", "rid-beta")] (url "/rid/fast")
+    in
+    check "fast request sees its own fiber rid"
+      (fast_resp.status = 200 && fast_resp.body = "rid-beta");
+    check "slow request completed"
+      (await_until ~timeout:2.0 (fun () -> !slow_resp <> None));
+    check "slow request rid preserved across fiber yield on single worker"
+      (match !slow_resp with
+       | Some r -> r.status = 200 && r.body = "rid-alpha:rid-alpha"
+       | None -> false))
+
 let () =
   test_invalid_config ();
+  test_fiber_isolated_request_id ();
   test_default_pool_keepalive_and_longpoll ();
   test_configurable_concurrency_limit ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;

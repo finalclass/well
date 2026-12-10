@@ -9,13 +9,20 @@ let _form_params_fn : (request -> (string * string) list) ref =
 
 (* ── Request context for logging ──────────────────────────────────── *)
 
-let _current_request_id : string option Domain.DLS.key =
-  Domain.DLS.new_key (fun () -> None)
+let _current_request_id : string Eio.Fiber.key = Eio.Fiber.create_key ()
+
+let current_request_id () =
+  try Eio.Fiber.get _current_request_id
+  with _ -> None
+
+let with_request_id rid f =
+  try Eio.Fiber.with_binding _current_request_id rid f
+  with Effect.Unhandled _ -> f ()
 
 let req_ctx (req : request) =
   let ctx = [("sid", String.sub req.session_id 0 (min 8 (String.length req.session_id)));
              ("meth", req.meth); ("path", req.path)] in
-  let ctx = match Domain.DLS.get _current_request_id with
+  let ctx = match current_request_id () with
     | Some rid -> ("rid", rid) :: ctx | None -> ctx in
   let ctx = match Session_store.get ~session_id:req.session_id ~key:"user_id" with
     | Some uid -> ("uid", uid) :: ctx | None -> ctx in

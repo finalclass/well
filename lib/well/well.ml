@@ -936,14 +936,11 @@ let handle_connection_with ~run_in_pool flow _addr =
       let reply =
         run_in_pool (fun () ->
           let resp =
-            Fun.protect
-              ~finally:(fun () -> Domain.DLS.set Middleware._current_request_id None)
-              (fun () ->
-                Domain.DLS.set Middleware._current_request_id (Some req_id);
-                try pipeline req
-                with
-                | Eio.Cancel.Cancelled _ as exn -> raise exn
-                | exn -> safe_500 exn "handler")
+            Middleware.with_request_id req_id (fun () ->
+              try pipeline req
+              with
+              | Eio.Cancel.Cancelled _ as exn -> raise exn
+              | exn -> safe_500 exn "handler")
           in
           Telemetry.incr_requests ();
           let dt_us = int_of_float ((Unix.gettimeofday () -. t0) *. 1e6) in
