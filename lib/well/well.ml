@@ -585,21 +585,24 @@ let ws_max_frame_size n =
 let _max_connections = ref 10_000
 let _max_connections_per_ip = ref 100
 let _max_requests_per_connection = ref 1_000
+let _max_concurrent_requests =
+  ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
 
-(** Set the maximum number of concurrent connections. Default is 10,000. *)
 let max_connections n =
   if n < 1 then invalid_arg "Well.max_connections: must be positive";
   _max_connections := n
 
-(** Set the maximum number of concurrent connections per IP address. Default is 100. *)
 let max_connections_per_ip n =
   if n < 1 then invalid_arg "Well.max_connections_per_ip: must be positive";
   _max_connections_per_ip := n
 
-(** Set the maximum number of requests per keep-alive connection. Default is 1,000. *)
 let max_requests_per_connection n =
   if n < 1 then invalid_arg "Well.max_requests_per_connection: must be positive";
   _max_requests_per_connection := n
+
+let max_concurrent_requests n =
+  if n < 0 then invalid_arg "Well.max_concurrent_requests: must be non-negative";
+  _max_concurrent_requests := n
 
 let _conn_count = Atomic.make 0
 let _ip_conn_store : (string, int) Hashtbl.t = Hashtbl.create 256
@@ -690,7 +693,33 @@ let enable_tcp_nodelay flow =
       Eio_unix.Fd.use ~if_closed:(fun () -> ()) fd (fun unix_fd ->
         try Unix.setsockopt unix_fd Unix.TCP_NODELAY true with _ -> ())
 
-let handle_connection flow _addr =
+exception Request_aborted
+
+let make_request_dispatcher ~pool =
+  let sem =
+    let limit = !_max_concurrent_requests in
+    if limit > 0 then Some (Eio.Semaphore.make limit) else None
+  in
+  let submit fn =
+    let aborted_p, aborted_r = Eio.Promise.create () in
+    Fun.protect
+      ~finally:(fun () -> Eio.Promise.resolve aborted_r ())
+      (fun () ->
+        Eio.Executor_pool.submit_exn pool ~weight:0.0 (fun () ->
+          Eio.Fiber.first
+            (fun () ->
+              Eio.Promise.await aborted_p;
+              raise Request_aborted)
+            fn))
+  in
+  fun fn ->
+    match sem with
+    | None -> submit fn
+    | Some s ->
+        Eio.Semaphore.acquire s;
+        Fun.protect ~finally:(fun () -> Eio.Semaphore.release s) (fun () -> submit fn)
+
+let handle_connection_with ~run_in_pool flow _addr =
   enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
   let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
@@ -814,7 +843,9 @@ let handle_connection flow _addr =
         | Some (route, params) ->
             hit := ("cap", route_pattern route);
             (try route.handler { req with params }
-             with exn -> safe_500 exn "cap handler")
+             with
+             | Eio.Cancel.Cancelled _ as exn -> raise exn
+             | exn -> safe_500 exn "cap handler")
         | None ->
         let effective_meth =
           if req.meth = "HEAD" then
@@ -898,72 +929,89 @@ let handle_connection flow _addr =
         | Some id when Http_parse.is_valid_header_value id -> id
         | _ -> generate_request_id ()
       in
-      Domain.DLS.set Middleware._current_request_id (Some req_id);
       let req =
         { meth; path; headers = hdrs; body; params = [];
           query = query_params; session_id = ""; _context = [] }
       in
-      let resp =
-        try pipeline req
-        with exn -> safe_500 exn "handler"
-      in
-      Domain.DLS.set Middleware._current_request_id None;
-      Telemetry.incr_requests ();
-      let dt_us = int_of_float ((Unix.gettimeofday () -. t0) *. 1e6) in
-      Telemetry.add_latency_us dt_us;
-      let class_, route = !hit in
-      let http_status = response_status resp in
-      Metrics.observe_http ~class_ ~meth ~route ~status:http_status ~us:dt_us;
-      let content_type = String.lowercase_ascii (response_content_type resp) in
-      let document =
-        class_ = "app"
-        && http_status >= 200
-        && http_status < 300
-        && (let rec contains s sub i =
-              let sl = String.length s and nl = String.length sub in
-              if i + nl > sl then false
-              else if String.sub s i nl = sub then true
-              else contains s sub (i + 1)
-            in
-            contains content_type "text/html" 0)
-      in
-      if document then begin
-        try
-          let session_id =
-            match parse_session_id hdrs with
-            | Some sid -> Some sid
-            | None ->
-                match response_header "set-cookie" resp with
-                | None -> None
-                | Some cookie ->
-                    let pair =
-                      match String.index_opt cookie ';' with
-                      | Some i -> String.sub cookie 0 i
-                      | None -> cookie
-                    in
-                    let pair = String.trim pair in
-                    let prefix = "well_session=" in
-                    let n = String.length prefix in
-                    if String.length pair >= n && String.sub pair 0 n = prefix then
-                      Some (String.trim (String.sub pair n (String.length pair - n)))
-                    else None
+      let reply =
+        run_in_pool (fun () ->
+          let resp =
+            Fun.protect
+              ~finally:(fun () -> Domain.DLS.set Middleware._current_request_id None)
+              (fun () ->
+                Domain.DLS.set Middleware._current_request_id (Some req_id);
+                try pipeline req
+                with
+                | Eio.Cancel.Cancelled _ as exn -> raise exn
+                | exn -> safe_500 exn "handler")
           in
-          begin
-            match session_id with
-            | None -> ()
-            | Some sid ->
-                let here = meth ^ " " ^ route in
-                let from_route =
-                  match Session_store.get ~session_id:sid ~key:"_well_doc" with
-                  | Some previous -> previous
-                  | None -> Metrics.entry
+          Telemetry.incr_requests ();
+          let dt_us = int_of_float ((Unix.gettimeofday () -. t0) *. 1e6) in
+          Telemetry.add_latency_us dt_us;
+          let class_, route = !hit in
+          let http_status = response_status resp in
+          Metrics.observe_http ~class_ ~meth ~route ~status:http_status ~us:dt_us;
+          let content_type = String.lowercase_ascii (response_content_type resp) in
+          let document =
+            class_ = "app"
+            && http_status >= 200
+            && http_status < 300
+            && (let rec contains s sub i =
+                  let sl = String.length s and nl = String.length sub in
+                  if i + nl > sl then false
+                  else if String.sub s i nl = sub then true
+                  else contains s sub (i + 1)
                 in
-                Metrics.observe_flow ~from_route ~to_route:here;
-                Session_store.set ~session_id:sid ~key:"_well_doc" ~value:here
-          end
-        with exn ->
-          Log.log ~level:"error" "metrics flow: %s" (Printexc.to_string exn)
-      end;
+                contains content_type "text/html" 0)
+          in
+          if document then begin
+            try
+              let session_id =
+                match parse_session_id hdrs with
+                | Some sid -> Some sid
+                | None ->
+                    match response_header "set-cookie" resp with
+                    | None -> None
+                    | Some cookie ->
+                        let pair =
+                          match String.index_opt cookie ';' with
+                          | Some i -> String.sub cookie 0 i
+                          | None -> cookie
+                        in
+                        let pair = String.trim pair in
+                        let prefix = "well_session=" in
+                        let n = String.length prefix in
+                        if String.length pair >= n && String.sub pair 0 n = prefix then
+                          Some (String.trim (String.sub pair n (String.length pair - n)))
+                        else None
+              in
+              begin
+                match session_id with
+                | None -> ()
+                | Some sid ->
+                    let here = meth ^ " " ^ route in
+                    let from_route =
+                      match Session_store.get ~session_id:sid ~key:"_well_doc" with
+                      | Some previous -> previous
+                      | None -> Metrics.entry
+                    in
+                    Metrics.observe_flow ~from_route ~to_route:here;
+                    Session_store.set ~session_id:sid ~key:"_well_doc" ~value:here
+              end
+            with
+            | Eio.Cancel.Cancelled _ as exn -> raise exn
+            | exn ->
+                Log.log ~level:"error" "metrics flow: %s" (Printexc.to_string exn)
+          end;
+          match extract_stream resp with
+          | Some (cfg, extra_hdrs) ->
+              `Stream_reply (cfg, ("X-Request-ID", req_id) :: extra_hdrs)
+          | None ->
+              let resolved = Compress.maybe_compress hdrs (resolve resp) in
+              let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
+              if resolved.r_status >= 500 then Telemetry.incr_errors ();
+              `Buffered_reply resolved)
+      in
       let wants_close = client_wants_close hdrs in
       let send_invalid_header_error msg =
         Log.log ~level:"error" "refused response with invalid header: %s" msg;
@@ -980,16 +1028,13 @@ let handle_connection flow _addr =
          with _ -> ());
         `Close
       in
-      match extract_stream resp with
-      | Some (cfg, extra_hdrs) ->
+      match reply with
+      | `Stream_reply (cfg, extra_hdrs) ->
           (try
-             write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
+             write_stream_response ~head:(meth = "HEAD") flow cfg extra_hdrs;
              `Close
            with Invalid_header msg -> send_invalid_header_error msg)
-      | None ->
-          let resolved = Compress.maybe_compress hdrs (resolve resp) in
-          let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
-          if resolved.r_status >= 500 then Telemetry.incr_errors ();
+      | `Buffered_reply resolved ->
           let ka = not wants_close && not (Drain.requested ()) in
           (try
              write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
@@ -1078,9 +1123,10 @@ let handle_connection flow _addr =
         (Printexc.to_string exn);
       (try do_close () with _ -> ()))
 
-(* ── TLS support ──────────────────────────────────────────────────── *)
+let handle_connection flow addr =
+  handle_connection_with ~run_in_pool:(fun f -> f ()) flow addr
 
-let handle_tls_connection tls_cfg flow addr =
+let handle_tls_connection_with ~run_in_pool tls_cfg flow addr =
   enable_tcp_nodelay flow;
   let tls_flow =
     try Some (Tls_eio.server_of_flow tls_cfg flow)
@@ -1096,7 +1142,10 @@ let handle_tls_connection tls_cfg flow addr =
   in
   match tls_flow with
   | None -> Eio.Flow.close flow
-  | Some tls -> handle_connection tls addr
+  | Some tls -> handle_connection_with ~run_in_pool tls addr
+
+let handle_tls_connection tls_cfg flow addr =
+  handle_tls_connection_with ~run_in_pool:(fun f -> f ()) tls_cfg flow addr
 
 let load_tls_config ~cert ~key =
   let fs = Env.fs () in
@@ -1465,17 +1514,22 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
     in
     Log.log "listening on %s://%s:%d (%d workers)" scheme host_str port
       domain_count;
+    let pool =
+      Eio.Executor_pool.create ~sw ~domain_count
+        (Env.domain_mgr ())
+    in
+    let run_in_pool = make_request_dispatcher ~pool in
     let inner_handler =
       match domain with
       | Some _ ->
           (fun flow addr ->
             match !(Acme._tls_config) with
-            | Some cfg -> handle_tls_connection cfg flow addr
+            | Some cfg -> handle_tls_connection_with ~run_in_pool cfg flow addr
             | None -> Eio.Flow.close flow)
       | None ->
           (match tls_cfg with
-           | Some cfg -> handle_tls_connection cfg
-           | None -> handle_connection)
+           | Some cfg -> handle_tls_connection_with ~run_in_pool cfg
+           | None -> handle_connection_with ~run_in_pool)
     in
     let handler flow addr =
       let serve () =
@@ -1494,18 +1548,15 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
         serve
     in
     Eio.Fiber.fork ~sw (fun () ->
-      let pool =
-        Eio.Executor_pool.create ~sw ~domain_count
-          (Env.domain_mgr ())
-      in
       let rec accept_loop () =
         let flow, addr = Eio.Net.accept ~sw socket in
-        ignore (Eio.Executor_pool.submit_fork ~sw pool ~weight:0.1
-          (fun () ->
-            try handler flow addr
-            with exn ->
-              Log.log ~level:"error" "worker error: %s"
-                (Printexc.to_string exn)));
+        Eio.Fiber.fork ~sw (fun () ->
+          try handler flow addr
+          with
+          | Eio.Cancel.Cancelled _ -> ()
+          | exn ->
+            Log.log ~level:"error" "worker error: %s"
+              (Printexc.to_string exn));
         accept_loop ()
       in
       Eio.Fiber.first accept_loop (fun () -> Eio.Promise.await draining_p);
@@ -1562,16 +1613,18 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   let socket =
     Eio.Net.listen net ~sw ~backlog:128 ~reuse_addr:true addr
   in
+  let pool =
+    Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
+  in
+  let run_in_pool = make_request_dispatcher ~pool in
   Eio.Fiber.fork ~sw (fun () ->
-    let pool =
-      Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
-    in
     let rec accept_loop () =
       let flow, addr = Eio.Net.accept ~sw socket in
-      ignore (Eio.Executor_pool.submit_fork ~sw pool ~weight:0.1
-        (fun () ->
-          try handle_connection flow addr
-          with _ -> ()));
+      Eio.Fiber.fork ~sw (fun () ->
+        Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
+          (fun () ->
+            try handle_connection_with ~run_in_pool flow addr
+            with _ -> ()));
       accept_loop ()
     in
     accept_loop ());
