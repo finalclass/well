@@ -298,7 +298,106 @@ let () =
                   Well.Metrics.retain_at ~now_minute;
                   expect (count_rows "well_http_hour") |> to_equal_int 0;
                   expect (List.length (Well.Metrics.http_summary ~minutes:(14 * 1440)))
-                  |> to_equal_int 0))));
+                  |> to_equal_int 0));
+
+          it "handles WAL contention across 2 connections without losing sessions and propagates busy errors" (fun () ->
+              let old_mem = !Well.Db.memory_mode in
+              let old_dir = !Well.Db.data_dir in
+              let tmp_dir = Filename.temp_dir "well-wal-metrics" "" in
+              let rec rm_rf path =
+                match Unix.lstat path with
+                | { Unix.st_kind = Unix.S_DIR; _ } ->
+                    Array.iter (fun e -> rm_rf (Filename.concat path e)) (Sys.readdir path);
+                    Unix.rmdir path
+                | _ -> Unix.unlink path
+                | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+              in
+              Well.Db.close_well_db ();
+              Well.Db.memory_mode := false;
+              Well.Db.data_dir := tmp_dir;
+              Fun.protect
+                ~finally:(fun () ->
+                  Well.Db.close_well_db ();
+                  Well.Db.memory_mode := old_mem;
+                  Well.Db.data_dir := old_dir;
+                  Well.Metrics._reset ();
+                  rm_rf tmp_dir)
+                (fun () ->
+                  Well.Metrics._reset ();
+                  Well.Session.set ~session_id:"init" ~key:"k" ~value:"v";
+                  let db_path = Filename.concat tmp_dir "well.sqlite" in
+                  let ext_db = Sqlite3.db_open ~mutex:`FULL db_path in
+                  Fun.protect
+                    ~finally:(fun () -> ignore (Sqlite3.db_close ext_db))
+                    (fun () ->
+                      ignore (Sqlite3.exec ext_db "PRAGMA journal_mode=WAL");
+                      ignore (Sqlite3.exec ext_db "PRAGMA busy_timeout=5000");
+                      let lock_held = Atomic.make false in
+                      let release_lock = Atomic.make false in
+                      let holder =
+                        Domain.spawn (fun () ->
+                          match Sqlite3.exec ext_db "BEGIN IMMEDIATE" with
+                          | Sqlite3.Rc.OK ->
+                              ignore
+                                (Sqlite3.exec ext_db
+                                   "INSERT OR REPLACE INTO _well_sessions (session_id, key, value, updated_at) VALUES ('ext', 'k', '1', 0.0)");
+                              Atomic.set lock_held true;
+                              let deadline = Unix.gettimeofday () +. 0.08 in
+                              while (not (Atomic.get release_lock)) && Unix.gettimeofday () < deadline do
+                                Unix.sleepf 0.005
+                              done;
+                              ignore (Sqlite3.exec ext_db "COMMIT")
+                          | _ -> Atomic.set lock_held true)
+                      in
+                      while not (Atomic.get lock_held) do
+                        Unix.sleepf 0.002
+                      done;
+                      Well.Session.set ~session_id:"wal-sid" ~key:"user_id" ~value:"42";
+                      Domain.join holder;
+                      expect
+                        (Well.Session.get ~session_id:"wal-sid" ~key:"user_id" = Some "42")
+                      |> to_be_true;
+                      let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
+                      let rollup_domain =
+                        Domain.spawn (fun () ->
+                          for i = 0 to 14 do
+                            let old_m = ((now_minute - (2 * 1440)) / 60 * 60) + (i mod 50) in
+                            insert_http_min ~minute:old_m
+                              ~route:(Printf.sprintf "/wal/%d" i)
+                              ~count:1 ~sum_us:1000 ~c2xx:1 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+                            Well.Metrics.retain_at ~now_minute
+                          done)
+                      in
+                      let sess_ok = ref 0 in
+                      for i = 0 to 39 do
+                        let sid = Printf.sprintf "concurrent-sid-%d" i in
+                        let v = Printf.sprintf "val-%d" i in
+                        Well.Session.set ~session_id:sid ~key:"k" ~value:v;
+                        if Well.Session.get ~session_id:sid ~key:"k" = Some v then incr sess_ok
+                      done;
+                      Domain.join rollup_domain;
+                      expect !sess_ok |> to_equal_int 40;
+                      for _ = 1 to 4 do
+                        Well.Db.with_well_db (fun db ->
+                          ignore (Sqlite3.exec db "PRAGMA busy_timeout=1"))
+                      done;
+                      let rc = Sqlite3.exec ext_db "BEGIN IMMEDIATE" in
+                      expect (rc = Sqlite3.Rc.OK) |> to_be_true;
+                      ignore
+                        (Sqlite3.exec ext_db
+                           "INSERT OR REPLACE INTO _well_sessions (session_id, key, value, updated_at) VALUES ('ext2', 'k', '2', 0.0)");
+                      let raised_on_busy =
+                        try
+                          Well.Session.set ~session_id:"blocked-sid" ~key:"k" ~value:"x";
+                          false
+                        with Failure _ -> true
+                      in
+                      ignore (Sqlite3.exec ext_db "ROLLBACK");
+                      for _ = 1 to 4 do
+                        Well.Db.with_well_db (fun db ->
+                          ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000"))
+                      done;
+                      expect raised_on_busy |> to_be_true)))));
 
   let result = run ~source_file:__FILE__ () in
   if result.failed > 0 then exit 1;

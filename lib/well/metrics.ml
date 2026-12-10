@@ -141,12 +141,24 @@ let set_retention_days days =
   last_retain_minute := -1;
   Mutex.unlock mu
 
+let max_busy_retries = 10
+
+let busy_backoff attempt =
+  let delay = 0.005 *. float_of_int (attempt + 1) in
+  try Env.sleep delay with _ -> Unix.sleepf delay
+
 let exec db sql =
-  match Sqlite3.exec db sql with
-  | Sqlite3.Rc.OK -> ()
-  | rc ->
-      failwith
-        ("metrics: " ^ Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db)
+  let rec loop attempt =
+    match Sqlite3.exec db sql with
+    | Sqlite3.Rc.OK -> ()
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
+        busy_backoff attempt;
+        loop (attempt + 1)
+    | rc ->
+        failwith
+          ("metrics: " ^ Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db)
+  in
+  loop 0
 
 let with_transaction db f =
   exec db "BEGIN IMMEDIATE";
@@ -262,9 +274,16 @@ let bind_text stmt i s =
 let finish stmt = ignore (Sqlite3.finalize stmt)
 
 let run stmt =
-  match Sqlite3.step stmt with
-  | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
-  | rc -> failwith ("metrics step: " ^ Sqlite3.Rc.to_string rc)
+  let rec loop attempt =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
+        ignore (Sqlite3.reset stmt);
+        busy_backoff attempt;
+        loop (attempt + 1)
+    | rc -> failwith ("metrics step: " ^ Sqlite3.Rc.to_string rc)
+  in
+  loop 0
 
 let with_stmt db sql f =
   let stmt = Sqlite3.prepare db sql in

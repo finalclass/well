@@ -337,7 +337,8 @@ let memory_mode = ref false
 
 let _init_conn db =
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
-  ignore (Sqlite3.exec db "PRAGMA synchronous=NORMAL")
+  ignore (Sqlite3.exec db "PRAGMA synchronous=NORMAL");
+  ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000")
 
 let _db_open ?(uri = false) filename =
   Sqlite3.db_open ~uri ~mutex:`FULL filename
@@ -626,6 +627,7 @@ let backup path =
 let with_test_db f =
   let db = _db_open ":memory:" in
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
+  ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000");
   migrate_tables db !registered_tables;
   Fun.protect
     ~finally:(fun () -> ignore (Sqlite3.db_close db))
@@ -883,7 +885,9 @@ let fetch_yojson db sql params =
   | Sqlite3.Rc.OK -> List.rev !results
   | rc -> failwith ("Well.Db.fetch_yojson: " ^ Sqlite3.Rc.to_string rc)
 
-(** Close all connections in the framework database pool. Safe to call multiple times. *)
+let _well_close_hooks : (unit -> unit) list ref = ref []
+let on_well_db_close f = _well_close_hooks := f :: !_well_close_hooks
+
 let close_well_db () =
   Mutex.lock _well_mu;
   Fun.protect ~finally:(fun () -> Mutex.unlock _well_mu) (fun () ->
@@ -900,7 +904,8 @@ let close_well_db () =
              ignore (Sqlite3.db_close conn.db)))
         conns;
       _well_closing := false;
-      Condition.broadcast _well_cond
+      Condition.broadcast _well_cond;
+      List.iter (fun f -> f ()) !_well_close_hooks
     | None ->
       while !_well_active > 0 do
         Condition.wait _well_cond _well_mu
