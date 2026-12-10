@@ -398,13 +398,26 @@ let write_service db minute service rpc agg =
 let retention_bounds ~retention_days now_minute =
   let retention_minutes = retention_days * 1440 in
   let min_keep_minute = now_minute - retention_minutes in
-  let min_keep_hour = min_keep_minute / 60 in
+  let min_keep_hour = (now_minute / 60) - (retention_days * 24) in
   let minute_window = min minute_retention_minutes retention_minutes in
   let rollup_before_hour = (now_minute - minute_window) / 60 in
   let rollup_before_minute = rollup_before_hour * 60 in
   let rollup_from_minute = min_keep_hour * 60 in
   let minute_delete_before = max rollup_before_minute min_keep_minute in
   (rollup_from_minute, rollup_before_minute, minute_delete_before, min_keep_hour)
+
+let window_bounds ~now_minute = function
+  | "day" -> (now_minute - 1440 + 1, now_minute)
+  | "week" ->
+      let split_hour = (now_minute / 60) - 168 in
+      (split_hour * 60, now_minute)
+  | "prev_week" ->
+      let split_hour = (now_minute / 60) - 168 in
+      ((split_hour - 168) * 60, (split_hour * 60) - 1)
+  | "14d" ->
+      let start_hour = (now_minute / 60) - 336 in
+      (start_hour * 60, now_minute)
+  | _ -> (now_minute - 60 + 1, now_minute)
 
 let rollup_http_sql =
   Printf.sprintf
@@ -977,6 +990,65 @@ let service_summary_range ~from_minute ~to_minute =
 let service_summary ~minutes =
   let now_minute = minute_of (Unix.gettimeofday ()) in
   service_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
+
+let history_bounds () =
+  flush_now ();
+  Db.with_well_db (fun db ->
+      ensure db;
+      let update_min acc v =
+        match acc with
+        | None -> Some v
+        | Some cur -> Some (min cur v)
+      in
+      let update_max acc v =
+        match acc with
+        | None -> Some v
+        | Some cur -> Some (max cur v)
+      in
+      let read_opt_int sql =
+        with_stmt db sql (fun stmt ->
+            match Sqlite3.step stmt with
+            | Sqlite3.Rc.ROW -> (
+                match Sqlite3.column stmt 0 with
+                | Sqlite3.Data.INT n -> Some (Int64.to_int n)
+                | _ -> None)
+            | _ -> None)
+      in
+      let min_queries =
+        [ ("SELECT MIN(minute) FROM well_http_minute", fun x -> x)
+        ; ("SELECT MIN(minute) FROM well_http_flow_minute", fun x -> x)
+        ; ("SELECT MIN(minute) FROM well_service_minute", fun x -> x)
+        ; ("SELECT MIN(hour) FROM well_http_hour", fun h -> h * 60)
+        ; ("SELECT MIN(hour) FROM well_http_flow_hour", fun h -> h * 60)
+        ; ("SELECT MIN(hour) FROM well_service_hour", fun h -> h * 60) ]
+      in
+      let max_queries =
+        [ ("SELECT MAX(minute) FROM well_http_minute", fun x -> x)
+        ; ("SELECT MAX(minute) FROM well_http_flow_minute", fun x -> x)
+        ; ("SELECT MAX(minute) FROM well_service_minute", fun x -> x)
+        ; ("SELECT MAX(hour) FROM well_http_hour", fun h -> (h * 60) + 59)
+        ; ("SELECT MAX(hour) FROM well_http_flow_hour", fun h -> (h * 60) + 59)
+        ; ("SELECT MAX(hour) FROM well_service_hour", fun h -> (h * 60) + 59) ]
+      in
+      let oldest =
+        List.fold_left
+          (fun acc (sql, conv) ->
+            match read_opt_int sql with
+            | Some v -> update_min acc (conv v)
+            | None -> acc)
+          None min_queries
+      in
+      let newest =
+        List.fold_left
+          (fun acc (sql, conv) ->
+            match read_opt_int sql with
+            | Some v -> update_max acc (conv v)
+            | None -> acc)
+          None max_queries
+      in
+      match (oldest, newest) with
+      | Some a, Some b -> Some (a, b)
+      | _ -> None)
 
 let active_mutes () =
   load_mutes ();

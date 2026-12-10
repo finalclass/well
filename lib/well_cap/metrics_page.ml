@@ -10,12 +10,7 @@ let classes = [("app", "Application"); ("static", "Static"); ("cap", "CAP")]
 
 let window_range window =
   let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
-  match window with
-  | "day" -> (now_minute - 1440 + 1, now_minute)
-  | "week" -> (now_minute - 10_080 + 1, now_minute)
-  | "prev_week" -> (now_minute - 20_160 + 1, now_minute - 10_080)
-  | "14d" -> (now_minute - 20_160 + 1, now_minute)
-  | _ -> (now_minute - 60 + 1, now_minute)
+  Well.Metrics.window_bounds ~now_minute window
 
 let normalize_window = function
   | "day" -> "day"
@@ -39,6 +34,9 @@ let fmt_until ts =
   let t = Unix.localtime ts in
   Printf.sprintf "%04d-%02d-%02d %02d:%02d" (t.tm_year + 1900) (t.tm_mon + 1)
     t.tm_mday t.tm_hour t.tm_min
+
+let fmt_minute m =
+  fmt_until (float_of_int m *. 60.)
 
 let page_url ~window ~class_ =
   url "/_cap/metrics" [("window", window); ("class", class_)]
@@ -230,11 +228,28 @@ let view req ~window ~class_ http flow services mutes =
       in
       blocks ^ extra_table
   in
+  let from_minute, to_minute = window_range window in
+  let history_note =
+    let retention = Well.Metrics.retention_days () in
+    let available =
+      match Well.Metrics.history_bounds () with
+      | Some (oldest, newest) ->
+          Printf.sprintf "Available history: %s – %s" (fmt_minute oldest) (fmt_minute newest)
+      | None -> "Available history: none yet"
+    in
+    Printf.sprintf
+      {|<p style="color:var(--text-secondary);font-size:13px;margin:0 0 16px">Window: %s – %s · Retention: %d days · %s</p>|}
+      (esc (fmt_minute from_minute))
+      (esc (fmt_minute to_minute))
+      retention
+      (esc available)
+  in
   html_raw
     (Printf.sprintf
        {|%s
          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">%s</div>
-         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">%s</div>
+         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">%s</div>
+         %s
          <div class="card" style="margin-bottom:16px">
            <div class="card-title">Endpoints</div>
            <div style="overflow-x:auto"><table class="data-table"><thead><tr><th>Method</th><th>Route</th><th>Count</th><th>Mean</th><th>p95</th><th>2xx</th><th>4xx</th><th>5xx</th></tr></thead><tbody>%s</tbody></table></div>
@@ -245,7 +260,7 @@ let view req ~window ~class_ http flow services mutes =
            <p style="color:var(--text-secondary);margin-bottom:12px">Every registered service and actor method is recorded until it is muted or the service is disabled. Mute ends after the selected time. Disable leaves the whole service unmeasured until Enable.</p>
            %s
          </div>|}
-       (flash req) window_tabs class_tabs http_rows flow_card service_blocks)
+       (flash req) window_tabs class_tabs history_note http_rows flow_card service_blocks)
 
 let apply req ~window ~class_ =
   let service = field req "service" in

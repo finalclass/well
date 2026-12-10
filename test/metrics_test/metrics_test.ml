@@ -397,7 +397,35 @@ let () =
                         Well.Db.with_well_db (fun db ->
                           ignore (Sqlite3.exec db "PRAGMA busy_timeout=5000"))
                       done;
-                      expect raised_on_busy |> to_be_true)))));
+                      expect raised_on_busy |> to_be_true)));
+
+          it "splits week-over-week on a common full-hour boundary without bleeding across weeks" (fun () ->
+              Well.Metrics._reset ();
+              expect (Well.Metrics.history_bounds () = None) |> to_be_true;
+              let base_hour = (Well.Metrics.minute_of (Unix.gettimeofday ()) / 60) in
+              let now_minute = (base_hour * 60) + 17 in
+              let split_hour = base_hour - 168 in
+              insert_http_min ~minute:((split_hour * 60) - 1) ~route:"/edge"
+                ~count:11 ~sum_us:11000 ~c2xx:11 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+              insert_http_min ~minute:(split_hour * 60) ~route:"/edge"
+                ~count:22 ~sum_us:22000 ~c2xx:22 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+              insert_http_min ~minute:((split_hour * 60) + 59) ~route:"/edge"
+                ~count:33 ~sum_us:33000 ~c2xx:33 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+              Well.Metrics.retain_at ~now_minute;
+              let pw_from, pw_to = Well.Metrics.window_bounds ~now_minute "prev_week" in
+              let w_from, w_to = Well.Metrics.window_bounds ~now_minute "week" in
+              let d14_from, d14_to = Well.Metrics.window_bounds ~now_minute "14d" in
+              expect (pw_to + 1) |> to_equal_int w_from;
+              expect (w_from mod 60) |> to_equal_int 0;
+              let prev_rows = Well.Metrics.http_summary_range ~from_minute:pw_from ~to_minute:pw_to in
+              let week_rows = Well.Metrics.http_summary_range ~from_minute:w_from ~to_minute:w_to in
+              let both_rows = Well.Metrics.http_summary_range ~from_minute:d14_from ~to_minute:d14_to in
+              expect (Option.get (find_http "GET" "/edge" prev_rows)).count |> to_equal_int 11;
+              expect (Option.get (find_http "GET" "/edge" week_rows)).count |> to_equal_int 55;
+              expect (Option.get (find_http "GET" "/edge" both_rows)).count |> to_equal_int 66;
+              expect
+                (Well.Metrics.history_bounds () = Some ((split_hour - 1) * 60, (split_hour * 60) + 59))
+              |> to_be_true)));
 
   let result = run ~source_file:__FILE__ () in
   if result.failed > 0 then exit 1;
