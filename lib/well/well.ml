@@ -941,9 +941,18 @@ let handle_connection_with ~dispatcher flow _addr =
           if not !ownership_transferred then release_admission ())
         (fun () ->
       let reserve_body n =
-        if not (try_reserve_counter _body_memory_used ~limit:!_max_body_memory n) then
+        let limit = !_max_body_memory in
+        let next_total = !body_reserved + n in
+        let headroom =
+          if limit >= 1024 * 1024 then min (4 * 1024 * 1024) (limit / 8)
+          else 0
+        in
+        let effective_limit =
+          if next_total > 16 * 1024 then limit - headroom else limit
+        in
+        if not (try_reserve_counter _body_memory_used ~limit:effective_limit n) then
           raise Body_budget_exceeded;
-        body_reserved := !body_reserved + n
+        body_reserved := next_total
       in
       let body = read_body ~on_reserve:reserve_body reader hdrs in
       let is_cap_path =
