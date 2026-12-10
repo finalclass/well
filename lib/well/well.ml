@@ -1788,8 +1788,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
 
 (** Start a test server on a random port. Calls [f port] with the actual port number. *)
 let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
-  Random.self_init ();
-  let test_port = if port > 0 then port else 40000 + Random.int 20000 in
+  let requested_port = if port > 0 then port else 0 in
   let domain_count =
     match workers with
     | Some n when n > 0 -> n
@@ -1803,7 +1802,7 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   Eio.Switch.run @@ fun sw ->
   init_services ~sw;
   wire_cap ~disable_cap;
-  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, test_port) in
+  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, requested_port) in
   let pool =
     Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
   in
@@ -1820,7 +1819,12 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
       with
       | Error exn -> Eio.Promise.resolve listening_r (Error exn)
       | Ok socket ->
-          Eio.Promise.resolve listening_r (Ok ());
+          let bound_port =
+            match Eio.Net.listening_addr socket with
+            | `Tcp (_, p) -> p
+            | _ -> requested_port
+          in
+          Eio.Promise.resolve listening_r (Ok bound_port);
           let rec accept_loop () =
             let flow, addr = Eio.Net.accept ~sw:io_sw socket in
             Eio.Fiber.fork ~sw:io_sw (fun () ->
@@ -1831,9 +1835,11 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
             accept_loop ()
           in
           accept_loop ()));
-  (match Eio.Promise.await listening_p with
-   | Ok () -> ()
-   | Error exn -> raise exn);
+  let test_port =
+    match Eio.Promise.await listening_p with
+    | Ok p -> p
+    | Error exn -> raise exn
+  in
   f test_port
 
 let list_routes () = Router.list_routes ()
