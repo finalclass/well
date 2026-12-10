@@ -411,7 +411,7 @@ let test_sync_stream_producer_does_not_block_accept () =
       (await_until ~timeout:2.0 (fun () ->
         match !stream_resp with Some r -> r.status = 200 && r.body = "done" | None -> false)))
 
-let post_status ~net ~port ~path ~body =
+let post_status_and_headers ~net ~port ~path ~body =
   let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
   Eio.Switch.run @@ fun sw ->
   let flow = Eio.Net.connect ~sw net addr in
@@ -420,11 +420,33 @@ let post_status ~net ~port ~path ~body =
       "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
       path (String.length body)
   in
-  Eio.Flow.copy_string headers flow;
-  (try Eio.Flow.copy_string body flow with Eio.Io _ -> ());
+  (try
+     Eio.Flow.copy_string headers flow;
+     Eio.Flow.copy_string body flow
+   with Eio.Io _ -> ());
   let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
-  let st, _ = read_http_response reader in
-  st
+  let read_crlf () =
+    let line = Eio.Buf_read.line reader in
+    let n = String.length line in
+    if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1) else line
+  in
+  let status = read_crlf () in
+  let rec read_hdrs acc =
+    let line = read_crlf () in
+    if line = "" then acc
+    else
+      match String.index_opt line ':' with
+      | Some i ->
+          let k = String.lowercase_ascii (String.trim (String.sub line 0 i)) in
+          let v = String.trim (String.sub line (i + 1) (String.length line - i - 1)) in
+          read_hdrs ((k, v) :: acc)
+      | None -> read_hdrs acc
+  in
+  let hdrs = read_hdrs [] in
+  (status, hdrs)
+
+let post_status ~net ~port ~path ~body =
+  fst (post_status_and_headers ~net ~port ~path ~body)
 
 let test_body_memory_and_pending_budgets () =
   let bad_body_mem =
@@ -477,9 +499,11 @@ let test_body_memory_and_pending_budgets () =
         done;
         check "two 64 KiB uploads fit in 128 KiB body memory budget"
           (await_until ~timeout:2.0 (fun () -> Atomic.get upload_entered = 2));
-        let st503 = post_status ~net ~port ~path:"/budget/upload" ~body:payload in
-        check "third concurrent 64 KiB upload rejected with 503 before buffering"
-          (st503 = "HTTP/1.1 503 Service Unavailable");
+        let st503, hdrs503 = post_status_and_headers ~net ~port ~path:"/budget/upload" ~body:payload in
+        check "third concurrent 64 KiB upload rejected with 503 + Retry-After + Connection: close"
+          (st503 = "HTTP/1.1 503 Service Unavailable"
+           && List.assoc_opt "retry-after" hdrs503 = Some "1"
+           && List.assoc_opt "connection" hdrs503 = Some "close");
         let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
         let chunked_status =
           Eio.Switch.run @@ fun csw ->
@@ -524,6 +548,111 @@ let test_body_memory_and_pending_budgets () =
         let after_pending = Well.fetch (url "/budget/hold") in
         check "pending budget released after completion"
           (after_pending.status = 200)))
+
+let test_large_multipart_uploads_and_incremental_budget () =
+  let mib = 1024 * 1024 in
+  Well.max_body_size (16 * mib);
+  Well.max_body_memory (16 * mib);
+  Well.max_pending_requests 1024;
+  Well.post "/upload/part" (fun req ->
+    Well.text (string_of_int (String.length req.body)));
+  Well.ws "/upload/ws" (fun _ _ -> ());
+  Fun.protect
+    ~finally:(fun () ->
+      Well.max_body_size (10 * mib);
+      Well.max_body_memory (256 * mib);
+      Well.max_pending_requests 1024)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        let net = Well.Env.net () in
+        let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+        Eio.Switch.run @@ fun sw ->
+        let exact_max = String.make (16 * mib) 'm' in
+        let st_exact = post_status ~net ~port ~path:"/upload/part" ~body:exact_max in
+        check "single request at exact max_body_memory (16 MiB) succeeds despite small-request headroom"
+          (st_exact = "HTTP/1.1 200 OK");
+        let slow_flow = Eio.Net.connect ~sw net addr in
+        Eio.Flow.copy_string
+          (Printf.sprintf
+             "POST /upload/part HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+             (15 * mib) (String.make 1024 's'))
+          slow_flow;
+        Well.Env.sleep 0.03;
+        let part_8m = String.make (8 * mib) 'p' in
+        let st_inc = post_status ~net ~port ~path:"/upload/part" ~body:part_8m in
+        check "incremental body reservation lets 8 MiB upload pass while slow 15 MiB client sent only 1 KiB"
+          (st_inc = "HTTP/1.1 200 OK");
+        (try Eio.Flow.close slow_flow with _ -> ());
+        let ka_flow = Eio.Net.connect ~sw net addr in
+        let ka_reader = Eio.Buf_read.of_flow ~max_size:65536 ka_flow in
+        let ka_req =
+          Printf.sprintf
+            "POST /upload/part HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n"
+            (2 * mib)
+        in
+        Eio.Flow.copy_string ka_req ka_flow;
+        Eio.Flow.copy_string (String.make (2 * mib) 'k') ka_flow;
+        let st_ka1, b_ka1 = read_http_response ka_reader in
+        send_get ka_flow "/upload/part";
+        let st_ka2, _ = read_http_response ka_reader in
+        check "keep-alive stays healthy after large body with bounded reader"
+          (st_ka1 = "HTTP/1.1 200 OK" && b_ka1 = string_of_int (2 * mib)
+           && st_ka2 = "HTTP/1.1 405 Method Not Allowed");
+        let ws_over_flow = Eio.Net.connect ~sw net addr in
+        let ws_req =
+          Printf.sprintf
+            "GET /upload/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: %d\r\n\r\n"
+            (17 * mib)
+        in
+        (try Eio.Flow.copy_string ws_req ws_over_flow with Eio.Io _ -> ());
+        let ws_reader = Eio.Buf_read.of_flow ~max_size:65536 ws_over_flow in
+        let st_ws, _ = read_http_response ws_reader in
+        check "WebSocket upgrade enforces body size/memory budget before 101"
+          (st_ws = "HTTP/1.1 413 Payload Too Large");
+        let uploaded_bytes = Atomic.make 0 in
+        let saw_503 = Atomic.make 0 in
+        let unexpected = Atomic.make 0 in
+        let workers_done = Atomic.make 0 in
+        let parts_per_file = 13 in
+        let num_files = 3 in
+        let upload_one_part () =
+          let rec attempt tries =
+            let st, hdrs =
+              post_status_and_headers ~net ~port ~path:"/upload/part" ~body:part_8m
+            in
+            if st = "HTTP/1.1 200 OK" then
+              ignore (Atomic.fetch_and_add uploaded_bytes (8 * mib))
+            else if st = "HTTP/1.1 503 Service Unavailable" && tries < 40 then begin
+              if List.assoc_opt "retry-after" hdrs = None then
+                ignore (Atomic.fetch_and_add unexpected 1);
+              ignore (Atomic.fetch_and_add saw_503 1);
+              Well.Env.sleep 0.01;
+              attempt (tries + 1)
+            end else
+              ignore (Atomic.fetch_and_add unexpected 1)
+          in
+          attempt 0
+        in
+        for _ = 1 to num_files do
+          Eio.Fiber.fork ~sw (fun () ->
+            for _ = 1 to parts_per_file do
+              upload_one_part ()
+            done;
+            ignore (Atomic.fetch_and_add workers_done 1))
+        done;
+        check "3 parallel 104 MiB uploads in 8 MiB parts completed cleanly"
+          (await_until ~timeout:20.0 (fun () -> Atomic.get workers_done = num_files));
+        check "all 312 MiB uploaded with zero RST/unexpected statuses"
+          (Atomic.get uploaded_bytes = num_files * parts_per_file * 8 * mib
+           && Atomic.get unexpected = 0);
+        Gc.full_major ();
+        let live_bytes = (Gc.stat ()).live_words * (Sys.word_size / 8) in
+        check "live heap stays bounded after 312 MiB parallel uploads"
+          (live_bytes < 128 * mib);
+        let probe = Well.fetch ~method_:"POST" ~body:"ok" (url "/upload/part") in
+        check "small request succeeds cleanly after parallel 100+ MiB uploads"
+          (probe.status = 200 && probe.body = "2")))
 
 let unix_get port path =
   let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -897,5 +1026,6 @@ let () =
   test_sync_stream_producer_does_not_block_accept ();
   test_dg_heavy_cpu_alongside_fast_on_two_domains ();
   test_body_memory_and_pending_budgets ();
+  test_large_multipart_uploads_and_incremental_budget ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)

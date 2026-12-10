@@ -48,10 +48,35 @@ let parse_headers reader =
   in
   go [] 0 0
 
+let body_chunk_size = 65536
+
+let read_exact_incremental ?on_reserve reader len =
+  if len <= 0 then ""
+  else if len <= body_chunk_size then begin
+    (match on_reserve with Some f -> f len | None -> ());
+    Eio.Buf_read.take len reader
+  end else
+    let rec loop rem acc =
+      if rem <= 0 then String.concat "" (List.rev acc)
+      else
+        let step = min body_chunk_size rem in
+        (match on_reserve with Some f -> f step | None -> ());
+        let chunk = Eio.Buf_read.take step reader in
+        loop (rem - step) (chunk :: acc)
+    in
+    loop len []
+
 let read_chunked_body ~max_body_size ?on_reserve reader =
-  let buf = Buffer.create 4096 in
   let total = ref 0 in
-  let rec loop () =
+  let rec read_chunk_slices rem acc =
+    if rem <= 0 then acc
+    else
+      let step = min body_chunk_size rem in
+      (match on_reserve with Some f -> f step | None -> ());
+      let slice = Eio.Buf_read.take step reader in
+      read_chunk_slices (rem - step) (slice :: acc)
+  in
+  let rec loop acc =
     let line = read_line_crlf reader in
     let size_str =
       match String.index_opt line ';' with
@@ -59,19 +84,18 @@ let read_chunked_body ~max_body_size ?on_reserve reader =
       | None -> line
     in
     match int_of_string_opt ("0x" ^ String.trim size_str) with
-    | None | Some 0 -> Buffer.contents buf
+    | None | Some 0 -> String.concat "" (List.rev acc)
     | Some n ->
-        if n < 0 then Buffer.contents buf
+        if n < 0 then String.concat "" (List.rev acc)
         else begin
           total := !total + n;
           if !total > max_body_size then raise Body_too_large;
-          (match on_reserve with Some f -> f n | None -> ());
-          Buffer.add_string buf (Eio.Buf_read.take n reader);
+          let acc = read_chunk_slices n acc in
           (try ignore (read_line_crlf reader) with _ -> ());
-          loop ()
+          loop acc
         end
   in
-  loop ()
+  loop []
 
 let read_body ~max_body_size ?on_reserve reader headers =
   let is_chunked =
@@ -89,10 +113,7 @@ let read_body ~max_body_size ?on_reserve reader headers =
         | Some len ->
             if len <= 0 then ""
             else if len > max_body_size then raise Body_too_large
-            else begin
-              (match on_reserve with Some f -> f len | None -> ());
-              Eio.Buf_read.take len reader
-            end)
+            else read_exact_incremental ?on_reserve reader len)
 
 (* ── Response writing ────────────────────────────────────────────── *)
 

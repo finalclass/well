@@ -933,12 +933,60 @@ let make_request_dispatcher ~pool =
   in
   { run_request; run_background }
 
+let _http_reader_max_size = 128 * 1024
+
+let reserve_body_budget body_reserved n =
+  let limit = !_max_body_memory in
+  let next_total = !body_reserved + n in
+  let headroom =
+    if limit >= 1024 * 1024 then min (4 * 1024 * 1024) (limit / 8)
+    else 0
+  in
+  let effective_limit =
+    if next_total <= 16 * 1024 then limit + headroom else limit
+  in
+  if not (try_reserve_counter _body_memory_used ~limit:effective_limit n) then
+    raise Body_budget_exceeded;
+  body_reserved := next_total
+
 let handle_connection_with ~dispatcher flow _addr =
   enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
   let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  let reader =
-    Eio.Buf_read.of_flow ~max_size:(!_max_body_size + 4096) flow
+  let make_reader () =
+    Eio.Buf_read.of_flow ~initial_size:4096 ~max_size:_http_reader_max_size flow
+  in
+  let reader_ref = ref (make_reader ()) in
+  let maybe_shrink_reader body_len =
+    if body_len > 65536 && Eio.Buf_read.buffered_bytes !reader_ref = 0 then
+      reader_ref := make_reader ()
+  in
+  let drain_briefly () =
+    try
+      _with_ka_timeout 0.05 (fun () ->
+        let buf = Cstruct.create 4096 in
+        let rec loop left =
+          if left > 0 then
+            match Eio.Flow.single_read flow buf with
+            | 0 -> ()
+            | n -> loop (left - n)
+            | exception End_of_file -> ()
+        in
+        loop (64 * 1024))
+    with _ -> ()
+  in
+  let send_refusal ?(extra_headers = []) code reason =
+    let resp =
+      List.fold_left
+        (fun r (k, v) -> header k v r)
+        (`Text reason |> status code)
+        extra_headers
+    in
+    (try
+       write_response ~keep_alive:false flow (resolve resp);
+       (try Eio.Flow.shutdown flow `Send with _ -> ());
+       drain_briefly ()
+     with _ -> ())
   in
   Telemetry.incr_active_connections ();
   let do_close () =
@@ -946,6 +994,7 @@ let handle_connection_with ~dispatcher flow _addr =
     close_flow ()
   in
   let parse_incoming () =
+    let reader = !reader_ref in
     let clock = Env.mono_clock () in
     let deadline =
       match Mtime.add_span (Eio.Time.Mono.now clock) Mtime.Span.(30 * s) with
@@ -982,6 +1031,7 @@ let handle_connection_with ~dispatcher flow _addr =
   in
   let handle_ws_upgrade meth path hdrs query_params =
     dispatcher.run_background (fun () ->
+      let reader = !reader_ref in
       Log.log "ws upgrade: %s" path;
       let existing_session = parse_session_id hdrs in
       let session_id =
@@ -989,30 +1039,50 @@ let handle_connection_with ~dispatcher flow _addr =
         | Some sid -> sid
         | None -> generate_session_id ()
       in
+      let body_reserved = ref 0 in
+      let release_body () =
+        let bytes = !body_reserved in
+        if bytes > 0 then begin
+          body_reserved := 0;
+          release_counter _body_memory_used bytes
+        end
+      in
       Telemetry.incr_active_ws ();
       Fun.protect
-        ~finally:(fun () -> Telemetry.decr_active_ws ())
+        ~finally:(fun () ->
+          release_body ();
+          Telemetry.decr_active_ws ())
         (fun () ->
           match Router.match_ws_route path with
-          | Some (route, params) ->
-              (match Websocket.handshake hdrs flow reader with
-               | Ok ws ->
-                   let body = read_body reader hdrs in
-                   let req =
-                     { meth; path; headers = hdrs; body; params;
-                       query = query_params; session_id; _context = [] }
-                   in
-                   (try route.ws_handler req ws
-                    with
-                    | Eio.Cancel.Cancelled _ -> ()
-                    | exn ->
-                      Log.log ~level:"error" "ws handler error: %s"
-                        (Printexc.to_string exn));
-                   Websocket.close ws
-               | Error msg ->
-                   Log.log ~level:"error" "ws handshake error: %s" msg;
-                   let r = resolve (`Text "Bad Request" |> status 400) in
-                   write_response flow r)
+          | Some (route, params) -> (
+              match
+                try
+                  Ok (read_body ~on_reserve:(reserve_body_budget body_reserved) reader hdrs)
+                with
+                | Body_too_large -> Error (`Refuse (413, "Payload Too Large", []))
+                | Body_budget_exceeded ->
+                    Error (`Refuse (503, "Service Unavailable", [("Retry-After", "1")]))
+              with
+              | Error (`Refuse (code, reason, extra_headers)) ->
+                  send_refusal ~extra_headers code reason
+              | Ok body -> (
+                  match Websocket.handshake hdrs flow reader with
+                  | Ok ws ->
+                      let req =
+                        { meth; path; headers = hdrs; body; params;
+                          query = query_params; session_id; _context = [] }
+                      in
+                      (try route.ws_handler req ws
+                       with
+                       | Eio.Cancel.Cancelled _ -> ()
+                       | exn ->
+                         Log.log ~level:"error" "ws handler error: %s"
+                           (Printexc.to_string exn));
+                      Websocket.close ws
+                  | Error msg ->
+                      Log.log ~level:"error" "ws handshake error: %s" msg;
+                      let r = resolve (`Text "Bad Request" |> status 400) in
+                      write_response flow r))
           | None ->
               let r = resolve (`Text "Not Found" |> status 404) in
               write_response flow r);
@@ -1036,20 +1106,8 @@ let handle_connection_with ~dispatcher flow _addr =
         ~finally:(fun () ->
           if not !ownership_transferred then release_admission ())
         (fun () ->
-      let reserve_body n =
-        let limit = !_max_body_memory in
-        let next_total = !body_reserved + n in
-        let headroom =
-          if limit >= 1024 * 1024 then min (4 * 1024 * 1024) (limit / 8)
-          else 0
-        in
-        let effective_limit =
-          if next_total > 16 * 1024 then limit - headroom else limit
-        in
-        if not (try_reserve_counter _body_memory_used ~limit:effective_limit n) then
-          raise Body_budget_exceeded;
-        body_reserved := next_total
-      in
+      let reader = !reader_ref in
+      let reserve_body = reserve_body_budget body_reserved in
       let req_timeout = !_request_timeout in
       let body =
         if req_timeout > 0.0 then
@@ -1058,6 +1116,7 @@ let handle_connection_with ~dispatcher flow _addr =
         else
           read_body ~on_reserve:reserve_body reader hdrs
       in
+      maybe_shrink_reader (String.length body);
       let remaining_timeout =
         if req_timeout > 0.0 then begin
           let rem = req_timeout -. (Unix.gettimeofday () -. t0) in
@@ -1333,10 +1392,9 @@ let handle_connection_with ~dispatcher flow _addr =
     !result
   in
   let dispatch_request () =
-    Eio.Buf_read.ensure reader 1;
-    let refuse code reason =
-      (try write_response flow (resolve (`Text reason |> status code))
-       with _ -> ());
+    Eio.Buf_read.ensure !reader_ref 1;
+    let refuse ?extra_headers code reason =
+      send_refusal ?extra_headers code reason;
       `Handled `Close
     in
     let outcome =
@@ -1349,7 +1407,8 @@ let handle_connection_with ~dispatcher flow _addr =
           else `Handled (timed_http_request meth path hdrs query_params)
         with
         | Body_too_large -> refuse 413 "Payload Too Large"
-        | Body_budget_exceeded -> refuse 503 "Service Unavailable"
+        | Body_budget_exceeded ->
+            refuse ~extra_headers:[("Retry-After", "1")] 503 "Service Unavailable"
         | Headers_too_large -> refuse 431 "Request Header Fields Too Large")
     in
     match outcome with
@@ -1367,7 +1426,7 @@ let handle_connection_with ~dispatcher flow _addr =
   let rec ka_loop wait =
     let got_data =
       try
-        _with_ka_timeout wait (fun () -> Eio.Buf_read.ensure reader 1);
+        _with_ka_timeout wait (fun () -> Eio.Buf_read.ensure !reader_ref 1);
         true
       with _ -> false
     in

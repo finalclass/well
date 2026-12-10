@@ -66,7 +66,15 @@ open struct
     with End_of_file -> None
 
   let read_bytes reader n =
-    Eio.Buf_read.take n reader
+    if n <= 65536 then Eio.Buf_read.take n reader
+    else
+      let rec loop rem acc =
+        if rem <= 0 then String.concat "" (List.rev acc)
+        else
+          let step = min 65536 rem in
+          loop (rem - step) (Eio.Buf_read.take step reader :: acc)
+      in
+      loop n []
 
   let write_bytes flow str =
     Eio.Flow.write flow [ Cstruct.of_string str ]
