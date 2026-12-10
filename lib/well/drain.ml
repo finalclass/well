@@ -14,10 +14,12 @@ let request () =
     false
   end else true
 
+let acquire () = Atomic.incr held
 let release () = Atomic.decr held
+let in_flight () = Atomic.get held
 
 let hold f =
-  Atomic.incr held;
+  acquire ();
   Fun.protect ~finally:release f
 
 let unless refused f =

@@ -695,31 +695,117 @@ let enable_tcp_nodelay flow =
 
 exception Request_aborted
 
+type job_state = Pending | Started | Cancelled_before_start
+
+type worker_dispatcher = {
+  run_request :
+    'a. ?on_finish:(unit -> unit) -> (bool Atomic.t -> 'a) -> 'a;
+  run_background :
+    'a. (unit -> 'a) -> 'a;
+}
+
+let with_cpu_slot sem fn =
+  let held = ref false in
+  let acquire () =
+    if not !held then begin
+      Eio.Semaphore.acquire sem;
+      held := true
+    end
+  in
+  let release () =
+    if !held then begin
+      held := false;
+      Eio.Semaphore.release sem
+    end
+  in
+  acquire ();
+  Fun.protect ~finally:release (fun () ->
+    Effect.Deep.match_with fn ()
+      { retc = (fun v -> v);
+        exnc = (fun exn -> raise exn);
+        effc = fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Eio.Private.Effects.Suspend s ->
+              Some (fun (k : (a, _) Effect.Deep.continuation) ->
+                release ();
+                match Effect.perform (Eio.Private.Effects.Suspend s) with
+                | v -> (
+                    match acquire () with
+                    | () -> Effect.Deep.continue k v
+                    | exception exn -> Effect.Deep.discontinue k exn)
+                | exception exn ->
+                    Effect.Deep.discontinue k exn)
+          | _ -> None })
+
+let direct_dispatcher = {
+  run_request = (fun ?on_finish fn ->
+    let aborted = Atomic.make false in
+    Fun.protect
+      ~finally:(fun () -> match on_finish with Some f -> f () | None -> ())
+      (fun () -> fn aborted));
+  run_background = (fun fn -> fn ());
+}
+
 let make_request_dispatcher ~pool =
   let sem =
     let limit = !_max_concurrent_requests in
     if limit > 0 then Some (Eio.Semaphore.make limit) else None
   in
-  let submit fn =
+  let run_request ?on_finish fn =
+    let state = Atomic.make Pending in
+    let aborted = Atomic.make false in
     let aborted_p, aborted_r = Eio.Promise.create () in
+    let release_all () =
+      (match on_finish with Some f -> f () | None -> ());
+      Drain.release ()
+    in
+    Drain.acquire ();
     Fun.protect
-      ~finally:(fun () -> Eio.Promise.resolve aborted_r ())
+      ~finally:(fun () ->
+        Atomic.set aborted true;
+        Eio.Promise.resolve aborted_r ();
+        if Atomic.compare_and_set state Pending Cancelled_before_start then
+          release_all ())
       (fun () ->
         Eio.Executor_pool.submit_exn pool ~weight:0.0 (fun () ->
-          Eio.Fiber.first
-            (fun () ->
-              Eio.Promise.await aborted_p;
-              raise Request_aborted)
-            fn))
+          if Atomic.compare_and_set state Pending Started then
+            Fun.protect ~finally:release_all (fun () ->
+              if Atomic.get aborted then raise Request_aborted;
+              Eio.Fiber.first
+                (fun () ->
+                  Eio.Promise.await aborted_p;
+                  raise Request_aborted)
+                (fun () ->
+                  match sem with
+                  | None -> fn aborted
+                  | Some s -> with_cpu_slot s (fun () -> fn aborted)))
+          else
+            raise Request_aborted))
   in
-  fun fn ->
-    match sem with
-    | None -> submit fn
-    | Some s ->
-        Eio.Semaphore.acquire s;
-        Fun.protect ~finally:(fun () -> Eio.Semaphore.release s) (fun () -> submit fn)
+  let run_background fn =
+    let state = Atomic.make Pending in
+    let aborted = Atomic.make false in
+    let aborted_p, aborted_r = Eio.Promise.create () in
+    Fun.protect
+      ~finally:(fun () ->
+        Atomic.set aborted true;
+        Eio.Promise.resolve aborted_r ();
+        ignore (Atomic.compare_and_set state Pending Cancelled_before_start))
+      (fun () ->
+        Eio.Executor_pool.submit_exn pool ~weight:0.0 (fun () ->
+          if Atomic.compare_and_set state Pending Started then begin
+            if Atomic.get aborted then raise Request_aborted;
+            Eio.Fiber.first
+              (fun () ->
+                Eio.Promise.await aborted_p;
+                raise Request_aborted)
+              fn
+          end else
+            raise Request_aborted))
+  in
+  { run_request; run_background }
 
-let handle_connection_with ~run_in_pool flow _addr =
+let handle_connection_with ~dispatcher flow _addr =
   enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
   let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
@@ -767,41 +853,44 @@ let handle_connection_with ~run_in_pool flow _addr =
     (meth, path, hdrs, query_params, is_upgrade)
   in
   let handle_ws_upgrade meth path hdrs query_params =
-    Log.log "ws upgrade: %s" path;
-    let existing_session = parse_session_id hdrs in
-    let session_id =
-      match existing_session with
-      | Some sid -> sid
-      | None -> generate_session_id ()
-    in
-    Telemetry.incr_active_ws ();
-    (match Router.match_ws_route path with
-     | Some (route, params) ->
-         (match Websocket.handshake hdrs flow reader with
-          | Ok ws ->
-              let body = read_body reader hdrs in
-              let req =
-                { meth; path; headers = hdrs; body; params;
-                  query = query_params; session_id; _context = [] }
-              in
-              (try route.ws_handler req ws
-               with
-               | Eio.Cancel.Cancelled _ -> ()
-               | exn ->
-                 Log.log ~level:"error" "ws handler error: %s"
-                   (Printexc.to_string exn));
-              Websocket.close ws
-          | Error msg ->
-              Log.log ~level:"error" "ws handshake error: %s" msg;
-              let r = resolve (`Text "Bad Request" |> status 400) in
-              write_response flow r)
-     | None ->
-         let r = resolve (`Text "Not Found" |> status 404) in
-         write_response flow r);
-    Telemetry.decr_active_ws ();
-    `Close
+    dispatcher.run_background (fun () ->
+      Log.log "ws upgrade: %s" path;
+      let existing_session = parse_session_id hdrs in
+      let session_id =
+        match existing_session with
+        | Some sid -> sid
+        | None -> generate_session_id ()
+      in
+      Telemetry.incr_active_ws ();
+      Fun.protect
+        ~finally:(fun () -> Telemetry.decr_active_ws ())
+        (fun () ->
+          match Router.match_ws_route path with
+          | Some (route, params) ->
+              (match Websocket.handshake hdrs flow reader with
+               | Ok ws ->
+                   let body = read_body reader hdrs in
+                   let req =
+                     { meth; path; headers = hdrs; body; params;
+                       query = query_params; session_id; _context = [] }
+                   in
+                   (try route.ws_handler req ws
+                    with
+                    | Eio.Cancel.Cancelled _ -> ()
+                    | exn ->
+                      Log.log ~level:"error" "ws handler error: %s"
+                        (Printexc.to_string exn));
+                   Websocket.close ws
+               | Error msg ->
+                   Log.log ~level:"error" "ws handshake error: %s" msg;
+                   let r = resolve (`Text "Bad Request" |> status 400) in
+                   write_response flow r)
+          | None ->
+              let r = resolve (`Text "Not Found" |> status 404) in
+              write_response flow r);
+      `Close)
   in
-  let handle_http_request meth path hdrs query_params =
+  let handle_http_request ~flow_claimed meth path hdrs query_params =
       let t0 = Unix.gettimeofday () in
       let body = read_body reader hdrs in
       let is_cap_path =
@@ -933,8 +1022,23 @@ let handle_connection_with ~run_in_pool flow _addr =
         { meth; path; headers = hdrs; body; params = [];
           query = query_params; session_id = ""; _context = [] }
       in
+      let send_invalid_header_error msg =
+        Log.log ~level:"error" "refused response with invalid header: %s" msg;
+        Telemetry.incr_errors ();
+        let r = {
+          r_status = 500;
+          r_headers = [
+            ("X-Request-ID", req_id);
+            ("Content-Type", "text/plain; charset=utf-8");
+          ];
+          r_body = "Internal Server Error";
+        } in
+        (try write_response ~keep_alive:false ~head:(meth = "HEAD") flow r
+         with _ -> ());
+        `Close
+      in
       let reply =
-        run_in_pool (fun () ->
+        dispatcher.run_request (fun aborted ->
           let resp =
             Middleware.with_request_id req_id (fun () ->
               try pipeline req
@@ -1002,51 +1106,46 @@ let handle_connection_with ~run_in_pool flow _addr =
           end;
           match extract_stream resp with
           | Some (cfg, extra_hdrs) ->
-              `Stream_reply (cfg, ("X-Request-ID", req_id) :: extra_hdrs)
+              if Atomic.get aborted || not (Atomic.compare_and_set flow_claimed false true) then
+                `Aborted
+              else
+                (try
+                   write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
+                   `Streamed
+                 with Invalid_header msg ->
+                   ignore (send_invalid_header_error msg);
+                   `Streamed)
           | None ->
               let resolved = Compress.maybe_compress hdrs (resolve resp) in
               let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
               if resolved.r_status >= 500 then Telemetry.incr_errors ();
-              `Buffered_reply resolved)
+              if Atomic.get aborted then `Aborted
+              else `Buffered_reply resolved)
       in
       let wants_close = client_wants_close hdrs in
-      let send_invalid_header_error msg =
-        Log.log ~level:"error" "refused response with invalid header: %s" msg;
-        Telemetry.incr_errors ();
-        let r = {
-          r_status = 500;
-          r_headers = [
-            ("X-Request-ID", req_id);
-            ("Content-Type", "text/plain; charset=utf-8");
-          ];
-          r_body = "Internal Server Error";
-        } in
-        (try write_response ~keep_alive:false ~head:(meth = "HEAD") flow r
-         with _ -> ());
-        `Close
-      in
       match reply with
-      | `Stream_reply (cfg, extra_hdrs) ->
-          (try
-             write_stream_response ~head:(meth = "HEAD") flow cfg extra_hdrs;
-             `Close
-           with Invalid_header msg -> send_invalid_header_error msg)
+      | `Streamed | `Aborted -> `Close
       | `Buffered_reply resolved ->
-          let ka = not wants_close && not (Drain.requested ()) in
-          (try
-             write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
-             if ka then `KeepAlive else `Close
-           with Invalid_header msg -> send_invalid_header_error msg)
+          if not (Atomic.compare_and_set flow_claimed false true) then `Close
+          else
+            let ka = not wants_close && not (Drain.requested ()) in
+            (try
+               write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
+               if ka then `KeepAlive else `Close
+             with Invalid_header msg -> send_invalid_header_error msg)
   in
   let timed_http_request meth path hdrs query_params =
     let result = ref `Close in
+    let flow_claimed = Atomic.make false in
     (try
        _with_ka_timeout !_request_timeout (fun () ->
-         result := handle_http_request meth path hdrs query_params)
+         result := handle_http_request ~flow_claimed meth path hdrs query_params)
      with
      | Keep_alive_timeout | Eio__Time.Timeout ->
-         let r = resolve (`Text "Request Timeout" |> status 408) in
-         (try write_response flow r with _ -> ());
+         if Atomic.compare_and_set flow_claimed false true then begin
+           let r = resolve (`Text "Request Timeout" |> status 408) in
+           (try write_response ~keep_alive:false flow r with _ -> ())
+         end;
          result := `Close);
     !result
   in
@@ -1121,28 +1220,29 @@ let handle_connection_with ~run_in_pool flow _addr =
       (try do_close () with _ -> ()))
 
 let handle_connection flow addr =
-  handle_connection_with ~run_in_pool:(fun f -> f ()) flow addr
+  handle_connection_with ~dispatcher:direct_dispatcher flow addr
 
-let handle_tls_connection_with ~run_in_pool tls_cfg flow addr =
+let handle_tls_connection_with ~dispatcher tls_cfg flow addr =
   enable_tcp_nodelay flow;
   let tls_flow =
-    try Some (Tls_eio.server_of_flow tls_cfg flow)
-    with
-    | Tls_eio.Tls_alert a ->
-        Log.log ~level:"warn" "TLS alert: %s"
-          (Tls.Packet.alert_type_to_string a);
-        None
-    | Tls_eio.Tls_failure f ->
-        Log.log ~level:"error" "TLS failure: %s"
-          (Tls.Engine.string_of_failure f);
-        None
+    dispatcher.run_background (fun () ->
+      try Some (Tls_eio.server_of_flow tls_cfg flow)
+      with
+      | Tls_eio.Tls_alert a ->
+          Log.log ~level:"warn" "TLS alert: %s"
+            (Tls.Packet.alert_type_to_string a);
+          None
+      | Tls_eio.Tls_failure f ->
+          Log.log ~level:"error" "TLS failure: %s"
+            (Tls.Engine.string_of_failure f);
+          None)
   in
   match tls_flow with
   | None -> Eio.Flow.close flow
-  | Some tls -> handle_connection_with ~run_in_pool tls addr
+  | Some tls -> handle_connection_with ~dispatcher tls addr
 
 let handle_tls_connection tls_cfg flow addr =
-  handle_tls_connection_with ~run_in_pool:(fun f -> f ()) tls_cfg flow addr
+  handle_tls_connection_with ~dispatcher:direct_dispatcher tls_cfg flow addr
 
 let load_tls_config ~cert ~key =
   let fs = Env.fs () in
@@ -1515,18 +1615,18 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       Eio.Executor_pool.create ~sw ~domain_count
         (Env.domain_mgr ())
     in
-    let run_in_pool = make_request_dispatcher ~pool in
+    let dispatcher = make_request_dispatcher ~pool in
     let inner_handler =
       match domain with
       | Some _ ->
           (fun flow addr ->
             match !(Acme._tls_config) with
-            | Some cfg -> handle_tls_connection_with ~run_in_pool cfg flow addr
+            | Some cfg -> handle_tls_connection_with ~dispatcher cfg flow addr
             | None -> Eio.Flow.close flow)
       | None ->
           (match tls_cfg with
-           | Some cfg -> handle_tls_connection_with ~run_in_pool cfg
-           | None -> handle_connection_with ~run_in_pool)
+           | Some cfg -> handle_tls_connection_with ~dispatcher cfg
+           | None -> handle_connection_with ~dispatcher)
     in
     let handler flow addr =
       let serve () =
@@ -1613,14 +1713,14 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   let pool =
     Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
   in
-  let run_in_pool = make_request_dispatcher ~pool in
+  let dispatcher = make_request_dispatcher ~pool in
   Eio.Fiber.fork ~sw (fun () ->
     let rec accept_loop () =
       let flow, addr = Eio.Net.accept ~sw socket in
       Eio.Fiber.fork ~sw (fun () ->
         Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
           (fun () ->
-            try handle_connection_with ~run_in_pool flow addr
+            try handle_connection_with ~dispatcher flow addr
             with _ -> ()));
       accept_loop ()
     in

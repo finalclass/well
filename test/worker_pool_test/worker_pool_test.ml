@@ -166,9 +166,13 @@ let test_default_pool_keepalive_and_longpoll () =
 
 let test_configurable_concurrency_limit () =
   let stream_entered = Atomic.make 0 in
-  let gate_entered = Atomic.make 0 in
+  let poll_entered = Atomic.make 0 in
+  let cpu_entered = Atomic.make 0 in
+  let coop_entered = Atomic.make 0 in
   let stream_promise = ref None in
-  let gate_promise = ref None in
+  let poll_promise = ref None in
+  let cpu_release = Atomic.make false in
+  let coop_stop = Atomic.make false in
   Well.max_concurrent_requests 2;
   Well.keep_alive_timeout 5.0;
   Well.get "/limit/fast" (fun _ -> Well.text "ok");
@@ -179,20 +183,33 @@ let test_configurable_concurrency_limit () =
        | Some p -> Eio.Promise.await p
        | None -> ());
       write "done"));
-  Well.get "/limit/gate" (fun _ ->
-    ignore (Atomic.fetch_and_add gate_entered 1);
-    (match !gate_promise with
+  Well.get "/limit/poll" (fun _ ->
+    ignore (Atomic.fetch_and_add poll_entered 1);
+    (match !poll_promise with
      | Some p -> Eio.Promise.await p
      | None -> ());
-    Well.text "gated");
+    Well.text "polled");
+  Well.get "/limit/cpu" (fun _ ->
+    ignore (Atomic.fetch_and_add cpu_entered 1);
+    while not (Atomic.get cpu_release) do
+      Unix.sleepf 0.01
+    done;
+    Well.text "cpu");
+  Well.get "/limit/coop-cpu" (fun _ ->
+    ignore (Atomic.fetch_and_add coop_entered 1);
+    while not (Atomic.get coop_stop) do
+      Unix.sleepf 0.015;
+      Eio.Fiber.yield ()
+    done;
+    Well.text "coop");
   Fun.protect
     ~finally:(fun () -> Well.max_concurrent_requests 0)
     (fun () ->
       run_with_server ~workers:2 (fun port ->
         let stream_p, stream_r = Eio.Promise.create () in
-        let gate_p, gate_r = Eio.Promise.create () in
+        let poll_p, poll_r = Eio.Promise.create () in
         stream_promise := Some stream_p;
-        gate_promise := Some gate_p;
+        poll_promise := Some poll_p;
         let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
         let net = Well.Env.net () in
         let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
@@ -210,25 +227,53 @@ let test_configurable_concurrency_limit () =
           Eio.Fiber.fork ~sw (fun () ->
             stream_results.(i) <- Some (Well.fetch (url "/limit/stream")))
         done;
+        let poll_results = Array.make 6 None in
+        for i = 0 to 5 do
+          Eio.Fiber.fork ~sw (fun () ->
+            poll_results.(i) <- Some (Well.fetch (url "/limit/poll")))
+        done;
         check "streaming connections entered under concurrency limit 2"
           (await_until ~timeout:3.0 (fun () -> Atomic.get stream_entered = 6));
+        check "plain long-poll handlers entered under concurrency limit 2"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get poll_entered = 6));
         let t0 = Unix.gettimeofday () in
         let fast =
           try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/limit/fast")))
           with Eio.Time.Timeout -> None
         in
         let dt = Unix.gettimeofday () -. t0 in
-        check "fast request not blocked by 6 idle keep-alive + 6 streaming connections with limit=2"
+        check "fast request not blocked by 6 keep-alive + 6 stream + 6 plain long-poll with limit=2"
           (match fast with
            | Some r -> r.status = 200 && r.body = "ok" && dt < 1.0
            | None -> false);
-        let gate_results = Array.make 2 None in
+        let coop_results = Array.make 2 None in
         for i = 0 to 1 do
           Eio.Fiber.fork ~sw (fun () ->
-            gate_results.(i) <- Some (Well.fetch (url "/limit/gate")))
+            coop_results.(i) <- Some (Well.fetch (url "/limit/coop-cpu")))
         done;
-        check "two gated requests entered active slots"
-          (await_until ~timeout:3.0 (fun () -> Atomic.get gate_entered = 2));
+        check "two cooperative CPU jobs active across both domains"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get coop_entered = 2));
+        let t_coop = Unix.gettimeofday () in
+        let during_coop =
+          try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/limit/fast")))
+          with Eio.Time.Timeout -> None
+        in
+        let dt_coop = Unix.gettimeofday () -. t_coop in
+        check "lightweight request passes during long-poll with CPU busy on both domains"
+          (match during_coop with
+           | Some r -> r.status = 200 && r.body = "ok" && dt_coop < 0.5
+           | None -> false);
+        Atomic.set coop_stop true;
+        check "cooperative CPU requests completed"
+          (await_until ~timeout:3.0 (fun () ->
+            Array.for_all (function Some r -> r.Well.status = 200 && r.body = "coop" | None -> false) coop_results));
+        let cpu_results = Array.make 2 None in
+        for i = 0 to 1 do
+          Eio.Fiber.fork ~sw (fun () ->
+            cpu_results.(i) <- Some (Well.fetch (url "/limit/cpu")))
+        done;
+        check "two synchronous CPU requests entered active CPU slots"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get cpu_entered = 2));
         let third_done = Atomic.make false in
         let third_result = ref None in
         Eio.Fiber.fork ~sw (fun () ->
@@ -236,17 +281,21 @@ let test_configurable_concurrency_limit () =
           third_result := Some r;
           Atomic.set third_done true);
         Well.Env.sleep 0.12;
-        check "third active request waits while max_concurrent_requests=2 slots are busy"
+        check "third CPU request waits while max_concurrent_requests=2 CPU slots are busy"
           (not (Atomic.get third_done));
-        Eio.Promise.resolve gate_r ();
+        Atomic.set cpu_release true;
+        Eio.Promise.resolve poll_r ();
         Eio.Promise.resolve stream_r ();
-        check "third request finishes once a slot is freed"
+        check "third request finishes once a CPU slot is freed"
           (await_until ~timeout:3.0 (fun () -> Atomic.get third_done));
         check "third request returned 200"
           (match !third_result with Some r -> r.status = 200 && r.body = "ok" | None -> false);
-        check "gated requests completed"
+        check "CPU requests completed"
           (await_until ~timeout:3.0 (fun () ->
-            Array.for_all (function Some r -> r.Well.status = 200 && r.body = "gated" | None -> false) gate_results));
+            Array.for_all (function Some r -> r.Well.status = 200 && r.body = "cpu" | None -> false) cpu_results));
+        check "plain long-poll requests completed"
+          (await_until ~timeout:3.0 (fun () ->
+            Array.for_all (function Some r -> r.Well.status = 200 && r.body = "polled" | None -> false) poll_results));
         check "stream requests completed"
           (await_until ~timeout:3.0 (fun () ->
             Array.for_all (function Some r -> r.Well.status = 200 && r.body = "done" | None -> false) stream_results));
@@ -285,10 +334,89 @@ let test_fiber_isolated_request_id () =
        | Some r -> r.status = 200 && r.body = "rid-alpha:rid-alpha"
        | None -> false))
 
+let test_timeout_keeps_slot_until_worker_finishes () =
+  let worker_started = Atomic.make false in
+  let release_worker = Atomic.make false in
+  let worker_finished = Atomic.make false in
+  Well.max_concurrent_requests 1;
+  Well.request_timeout 0.15;
+  Well.get "/timeout/sync" (fun _ ->
+    Atomic.set worker_started true;
+    while not (Atomic.get release_worker) do
+      Unix.sleepf 0.01
+    done;
+    Atomic.set worker_finished true;
+    Well.text "late");
+  Well.get "/timeout/probe" (fun _ -> Well.text "probe");
+  Fun.protect
+    ~finally:(fun () ->
+      Well.max_concurrent_requests 0;
+      Well.request_timeout 30.0)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        Eio.Switch.run @@ fun sw ->
+        let timed_out = Well.fetch (url "/timeout/sync") in
+        check "timed-out sync handler returns 408" (timed_out.status = 408);
+        check "sync worker is still running after 408"
+          (Atomic.get worker_started && not (Atomic.get worker_finished));
+        let probe_done = Atomic.make false in
+        let probe_resp = ref None in
+        Eio.Fiber.fork ~sw (fun () ->
+          probe_resp := Some (Well.fetch (url "/timeout/probe"));
+          Atomic.set probe_done true);
+        Well.Env.sleep 0.08;
+        check "CPU slot stays occupied after 408 until worker finishes"
+          (not (Atomic.get probe_done));
+        Atomic.set release_worker true;
+        check "worker finishes after release"
+          (await_until ~timeout:2.0 (fun () -> Atomic.get worker_finished));
+        check "probe runs once timed-out worker actually completes"
+          (await_until ~timeout:2.0 (fun () -> Atomic.get probe_done));
+        check "probe succeeded with 200"
+          (match !probe_resp with Some r -> r.status = 200 && r.body = "probe" | None -> false)))
+
+let test_sync_stream_producer_does_not_block_accept () =
+  let stream_started = Atomic.make false in
+  let release_stream = Atomic.make false in
+  Well.max_concurrent_requests 0;
+  Well.get "/stream/sync-block" (fun _ ->
+    Well.stream ~content_type:"text/plain" (fun write ->
+      Atomic.set stream_started true;
+      while not (Atomic.get release_stream) do
+        Unix.sleepf 0.01
+      done;
+      write "done"));
+  Well.get "/stream/fast" (fun _ -> Well.text "fast");
+  run_with_server ~workers:2 (fun port ->
+    let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+    Eio.Switch.run @@ fun sw ->
+    let stream_resp = ref None in
+    Eio.Fiber.fork ~sw (fun () ->
+      stream_resp := Some (Well.fetch (url "/stream/sync-block")));
+    check "sync stream callback started"
+      (await_until ~timeout:2.0 (fun () -> Atomic.get stream_started));
+    let t0 = Unix.gettimeofday () in
+    let fast =
+      try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/stream/fast")))
+      with Eio.Time.Timeout -> None
+    in
+    let dt = Unix.gettimeofday () -. t0 in
+    check "new connection accepted and served while sync stream callback blocks a worker"
+      (match fast with
+       | Some r -> r.status = 200 && r.body = "fast" && dt < 0.5
+       | None -> false);
+    Atomic.set release_stream true;
+    check "sync stream completed"
+      (await_until ~timeout:2.0 (fun () ->
+        match !stream_resp with Some r -> r.status = 200 && r.body = "done" | None -> false)))
+
 let () =
   test_invalid_config ();
   test_fiber_isolated_request_id ();
   test_default_pool_keepalive_and_longpoll ();
   test_configurable_concurrency_limit ();
+  test_timeout_keeps_slot_until_worker_finishes ();
+  test_sync_stream_producer_does_not_block_accept ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)
