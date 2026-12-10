@@ -747,7 +747,7 @@ let load_mutes () =
                     :: !acc
                 done);
             !acc
-          with Sqlite3.SqliteError _ -> [])
+          with Sqlite3.Error _ | Sqlite3.SqliteError _ -> [])
     in
     Mutex.lock mu;
     if not !mutes_loaded then begin
@@ -808,7 +808,7 @@ let read_off_names () =
               acc := column_text stmt 0 :: !acc
             done);
         !acc
-      with Sqlite3.SqliteError _ -> [])
+      with Sqlite3.Error _ | Sqlite3.SqliteError _ -> [])
 
 let load_off_unlocked () =
   if not !off_loaded then begin
@@ -942,7 +942,7 @@ let http_summary_range ~from_minute ~to_minute =
                     dst.cother <- dst.cother + column_int stmt 8;
                     Array.iteri (fun i n -> dst.buckets.(i) <- dst.buckets.(i) + n) buckets)
               done)
-        with Sqlite3.SqliteError _ -> ());
+        with Sqlite3.Error _ | Sqlite3.SqliteError _ -> ());
     Mutex.lock mu;
     Hashtbl.iter
       (fun (minute, class_, meth, route) src ->
@@ -1009,7 +1009,7 @@ let flow_summary_range ~from_minute ~to_minute =
               while step_row stmt do
                 add_flow (column_text stmt 0, column_text stmt 1) (column_int stmt 2)
               done)
-        with Sqlite3.SqliteError _ -> ());
+        with Sqlite3.Error _ | Sqlite3.SqliteError _ -> ());
     Mutex.lock mu;
     Hashtbl.iter
       (fun (minute, from_route, to_route) src ->
@@ -1070,7 +1070,7 @@ let service_summary_range ~from_minute ~to_minute =
                     dst.err <- dst.err + column_int stmt 5;
                     Array.iteri (fun i n -> dst.buckets.(i) <- dst.buckets.(i) + n) buckets)
               done)
-        with Sqlite3.SqliteError _ -> ());
+        with Sqlite3.Error _ | Sqlite3.SqliteError _ -> ());
     Mutex.lock mu;
     Hashtbl.iter
       (fun (minute, service, rpc) src ->
@@ -1122,7 +1122,7 @@ let history_bounds () =
                   | Sqlite3.Data.INT n -> Some (Int64.to_int n)
                   | _ -> None
                 else None)
-          with Sqlite3.SqliteError _ -> None
+          with Sqlite3.Error _ | Sqlite3.SqliteError _ -> None
         in
         let min_queries =
           [ ("SELECT MIN(minute) FROM well_http_minute", fun x -> x)
