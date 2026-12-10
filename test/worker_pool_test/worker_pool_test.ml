@@ -1083,20 +1083,217 @@ let test_write_timeout_and_oversized_header_431 () =
             check "server closes stalled buffered response write after request_timeout"
               (closed && dt >= 0.15 && dt < 2.0))))
 
+let serve_burst ~port ~max_per_ip ~delay_ms =
+  if max_per_ip > 0 then Well.max_connections_per_ip max_per_ip;
+  Well.post "/burst/rpc" (fun req ->
+    if delay_ms > 0 then Well.Env.sleep (float_of_int delay_ms /. 1000.0);
+    Well.text (Printf.sprintf "ok:%d" (String.length req.body)));
+  Well.get "/burst/ping" (fun _ -> Well.text "pong");
+  Well.run ~port ~workers:2 ~disable_cap:true ()
+
+let available_ephemeral_port net =
+  Eio.Switch.run @@ fun sw ->
+  let socket =
+    Eio.Net.listen ~sw ~backlog:1 ~reuse_addr:true net
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  match Eio.Net.listening_addr socket with
+  | `Tcp (_, port) -> port
+  | `Unix _ -> failwith "expected TCP socket"
+
+let with_burst_server ~max_per_ip ~delay_ms f =
+  Eio_main.run @@ fun env ->
+  let dir = Filename.temp_dir "well-burst-200" "" in
+  let cwd = Eio.Path.(Eio.Stdenv.fs env / dir) in
+  let executable =
+    if Filename.is_relative Sys.executable_name then
+      Filename.concat (Sys.getcwd ()) Sys.executable_name
+    else Sys.executable_name
+  in
+  Fun.protect
+    ~finally:(fun () -> try Eio.Path.rmtree cwd with _ -> ())
+    (fun () ->
+      Eio.Switch.run @@ fun sw ->
+      let net = Eio.Stdenv.net env in
+      let clock = Eio.Stdenv.mono_clock env in
+      let port = available_ephemeral_port net in
+      let server =
+        Eio.Process.spawn ~sw ~cwd (Eio.Stdenv.process_mgr env)
+          [
+            executable;
+            "--burst-server";
+            string_of_int port;
+            string_of_int max_per_ip;
+            string_of_int delay_ms;
+          ]
+      in
+      let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+      let rec await_ready attempts =
+        match
+          Eio.Switch.run @@ fun conn_sw ->
+          let flow = Eio.Net.connect ~sw:conn_sw net addr in
+          Eio.Flow.copy_string
+            "GET /burst/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            flow;
+          let reader = Eio.Buf_read.of_flow ~max_size:4096 flow in
+          let status, body = read_http_response reader in
+          status = "HTTP/1.1 200 OK" && body = "pong"
+        with
+        | true -> ()
+        | false when attempts > 0 ->
+            Eio.Time.Mono.sleep clock 0.02;
+            await_ready (attempts - 1)
+        | false -> failwith "burst server ping failed"
+        | exception _ when attempts > 0 ->
+            Eio.Time.Mono.sleep clock 0.02;
+            await_ready (attempts - 1)
+        | exception exn -> raise exn
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          (try Eio.Process.signal server Sys.sigterm with _ -> ());
+          (try
+             Eio.Time.Timeout.run_exn (Eio.Time.Timeout.seconds clock 5.0)
+               (fun () -> ignore (Eio.Process.await server))
+           with _ -> ()))
+        (fun () ->
+          await_ready 250;
+          f net port))
+
+let read_http_response_with_headers reader =
+  let status_line = Eio.Buf_read.line reader in
+  let status_line =
+    if String.length status_line > 0
+       && status_line.[String.length status_line - 1] = '\r'
+    then String.sub status_line 0 (String.length status_line - 1)
+    else status_line
+  in
+  let rec read_headers acc =
+    let line = Eio.Buf_read.line reader in
+    let line =
+      if String.length line > 0 && line.[String.length line - 1] = '\r' then
+        String.sub line 0 (String.length line - 1)
+      else line
+    in
+    if line = "" then List.rev acc else read_headers (line :: acc)
+  in
+  let raw_headers = read_headers [] in
+  let hdrs =
+    List.filter_map
+      (fun line ->
+        match String.index_opt line ':' with
+        | Some i ->
+            let k = String.trim (String.sub line 0 i) in
+            let v =
+              String.trim (String.sub line (i + 1) (String.length line - i - 1))
+            in
+            Some (k, v)
+        | None -> None)
+      raw_headers
+  in
+  let head = String.concat "\n" raw_headers in
+  let len = content_length head in
+  let body = if len > 0 then Eio.Buf_read.take len reader else "" in
+  (status_line, hdrs, body)
+
+let send_burst_post net port body =
+  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+  let req =
+    Printf.sprintf
+      "POST /burst/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+      (String.length body) body
+  in
+  try
+    Eio.Switch.run @@ fun sw ->
+    let flow = Eio.Net.connect ~sw net addr in
+    Eio.Flow.copy_string req flow;
+    let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
+    let status, hdrs, resp_body = read_http_response_with_headers reader in
+    Ok (status, hdrs, resp_body)
+  with exn -> Error (Printexc.to_string exn)
+
+let has_header hdrs name value =
+  let name = String.lowercase_ascii name in
+  let value = String.lowercase_ascii value in
+  List.exists
+    (fun (k, v) ->
+      String.lowercase_ascii k = name && String.lowercase_ascii v = value)
+    hdrs
+
+let test_burst_200_concurrent_connections () =
+  let n = 200 in
+  let body_default = String.make 256 'a' in
+  let expected_body = Printf.sprintf "ok:%d" (String.length body_default) in
+  with_burst_server ~max_per_ip:0 ~delay_ms:30 (fun net port ->
+    let results = Array.make n (Error "not run") in
+    Eio.Switch.run (fun sw ->
+      for i = 0 to n - 1 do
+        Eio.Fiber.fork ~sw (fun () ->
+          results.(i) <- send_burst_post net port body_default)
+      done);
+    let ok_200 = ref 0 in
+    let err_503 = ref 0 in
+    let transport_err = ref 0 in
+    Array.iter
+      (function
+        | Ok ("HTTP/1.1 200 OK", _, b) when b = expected_body -> incr ok_200
+        | Ok ("HTTP/1.1 503 Service Unavailable", _, _) -> incr err_503
+        | Ok _ | Error _ -> incr transport_err)
+      results;
+    check "200 concurrent connections (default limits): all 200 succeed with 200 OK"
+      (!ok_200 = n && !err_503 = 0 && !transport_err = 0));
+  let body_limited = String.make 2048 'b' in
+  let expected_limited = Printf.sprintf "ok:%d" (String.length body_limited) in
+  with_burst_server ~max_per_ip:40 ~delay_ms:80 (fun net port ->
+    let results = Array.make n (Error "not run") in
+    Eio.Switch.run (fun sw ->
+      for i = 0 to n - 1 do
+        Eio.Fiber.fork ~sw (fun () ->
+          results.(i) <- send_burst_post net port body_limited)
+      done);
+    let ok_200 = ref 0 in
+    let valid_503 = ref 0 in
+    let transport_err = ref 0 in
+    Array.iter
+      (function
+        | Ok ("HTTP/1.1 200 OK", _, b) when b = expected_limited -> incr ok_200
+        | Ok ("HTTP/1.1 503 Service Unavailable", hdrs, _)
+          when has_header hdrs "retry-after" "1"
+               && has_header hdrs "connection" "close" ->
+            incr valid_503
+        | Ok _ | Error _ -> incr transport_err)
+      results;
+    check "200 concurrent connections (per-IP cap 40): zero transport/RST errors"
+      (!transport_err = 0 && !ok_200 + !valid_503 = n);
+    check "200 concurrent connections (per-IP cap 40): mixes 200 OK and clean 503 Retry-After"
+      (!ok_200 > 0 && !valid_503 > 0);
+    let after = send_burst_post net port body_limited in
+    check "per-IP connection slots recover after 200-connection burst"
+      (match after with
+       | Ok ("HTTP/1.1 200 OK", _, b) -> b = expected_limited
+       | _ -> false))
+
 let () =
-  test_invalid_config ();
-  test_yielding_sleep_fiber_both_and_stream_slots ();
-  test_fiber_isolated_request_id ();
-  test_every_and_main_domain_cpu_do_not_block_http ();
-  test_default_pool_keepalive_and_longpoll ();
-  test_configurable_concurrency_limit ();
-  test_timeout_preserves_started_handler_and_cancels_prestart ();
-  test_request_timeout_cancels_cooperative_handler ();
-  test_exception_and_cancelled_release_resources ();
-  test_sync_stream_producer_does_not_block_accept ();
-  test_dg_heavy_cpu_alongside_fast_on_two_domains ();
-  test_body_memory_and_pending_budgets ();
-  test_large_multipart_uploads_and_incremental_budget ();
-  test_write_timeout_and_oversized_header_431 ();
-  Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
-  exit (if !fail > 0 then 1 else 0)
+  match Array.to_list Sys.argv with
+  | [_; "--burst-server"; port; max_per_ip; delay_ms] ->
+      serve_burst ~port:(int_of_string port)
+        ~max_per_ip:(int_of_string max_per_ip)
+        ~delay_ms:(int_of_string delay_ms)
+  | _ ->
+      test_invalid_config ();
+      test_yielding_sleep_fiber_both_and_stream_slots ();
+      test_fiber_isolated_request_id ();
+      test_every_and_main_domain_cpu_do_not_block_http ();
+      test_default_pool_keepalive_and_longpoll ();
+      test_configurable_concurrency_limit ();
+      test_timeout_preserves_started_handler_and_cancels_prestart ();
+      test_request_timeout_cancels_cooperative_handler ();
+      test_exception_and_cancelled_release_resources ();
+      test_sync_stream_producer_does_not_block_accept ();
+      test_dg_heavy_cpu_alongside_fast_on_two_domains ();
+      test_body_memory_and_pending_budgets ();
+      test_large_multipart_uploads_and_incremental_budget ();
+      test_write_timeout_and_oversized_header_431 ();
+      test_burst_200_concurrent_connections ();
+      Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
+      exit (if !fail > 0 then 1 else 0)

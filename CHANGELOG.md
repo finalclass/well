@@ -22,6 +22,12 @@
   `<= 16 KiB` requests when enabled) and `Well.max_pending_requests`
   (`well.max_pending_requests`, default `0` = unlimited) return `503 Service
   Unavailable` with `Retry-After: 1` and `Connection: close` when exhausted.
+  Default `Well.max_connections_per_ip` is raised from `100` to `1000`
+  (configurable via `well.max_connections_per_ip`, alongside
+  `well.max_connections`), listen backlog is `1024`, and connection-limit
+  rejections log a warning and perform a clean HTTP `503` + `Retry-After: 1` +
+  `Connection: close` half-close/drain to avoid TCP `RST` errors on burst
+  clients.
 - **14-day CAP metrics retention with hourly rollup and resilient `well.sqlite` contention handling.**
   `Well.Metrics` retains minute-level aggregates for ~25 hours and atomically
   rolls older complete hours into `WITHOUT ROWID` hourly tables up to

@@ -592,8 +592,10 @@ let ws_max_frame_size n =
 
 (* ── Connection limits ────────────────────────────────────────────── *)
 
-let _max_connections = ref 10_000
-let _max_connections_per_ip = ref 100
+let _max_connections =
+  ref (max 1 (Config.get_int ~default:10_000 "well.max_connections"))
+let _max_connections_per_ip =
+  ref (max 1 (Config.get_int ~default:1_000 "well.max_connections_per_ip"))
 let _max_requests_per_connection = ref 1_000
 let _max_concurrent_requests =
   ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
@@ -954,6 +956,34 @@ let reserve_body_budget body_reserved n =
     body_reserved := next_total
   end
 
+let drain_briefly flow =
+  try
+    _with_ka_timeout 0.1 (fun () ->
+      let buf = Cstruct.create 4096 in
+      let rec loop left =
+        if left > 0 then
+          match Eio.Flow.single_read flow buf with
+          | 0 -> ()
+          | n -> loop (left - n)
+          | exception End_of_file -> ()
+      in
+      loop (64 * 1024))
+  with _ -> ()
+
+let send_refusal ?(extra_headers = []) flow code reason =
+  let resp =
+    List.fold_left
+      (fun r (k, v) -> header k v r)
+      (`Text reason |> status code)
+      extra_headers
+  in
+  try
+    _with_ka_timeout 1.0 (fun () ->
+      write_response ~keep_alive:false flow (resolve resp));
+    (try Eio.Flow.shutdown flow `Send with _ -> ());
+    drain_briefly flow
+  with _ -> ()
+
 let handle_connection_with ~dispatcher flow _addr =
   enable_tcp_nodelay flow;
   let close_flow () = Eio.Flow.close flow in
@@ -966,32 +996,8 @@ let handle_connection_with ~dispatcher flow _addr =
     if body_len > 65536 && Eio.Buf_read.buffered_bytes !reader_ref = 0 then
       reader_ref := make_reader ()
   in
-  let drain_briefly () =
-    try
-      _with_ka_timeout 0.05 (fun () ->
-        let buf = Cstruct.create 4096 in
-        let rec loop left =
-          if left > 0 then
-            match Eio.Flow.single_read flow buf with
-            | 0 -> ()
-            | n -> loop (left - n)
-            | exception End_of_file -> ()
-        in
-        loop (64 * 1024))
-    with _ -> ()
-  in
-  let send_refusal ?(extra_headers = []) code reason =
-    let resp =
-      List.fold_left
-        (fun r (k, v) -> header k v r)
-        (`Text reason |> status code)
-        extra_headers
-    in
-    (try
-       write_response ~keep_alive:false flow (resolve resp);
-       (try Eio.Flow.shutdown flow `Send with _ -> ());
-       drain_briefly ()
-     with _ -> ())
+  let send_refusal ?extra_headers code reason =
+    send_refusal ?extra_headers flow code reason
   in
   Telemetry.incr_active_connections ();
   let do_close () =
@@ -1455,14 +1461,12 @@ let handle_connection_with ~dispatcher flow _addr =
    with
   | Body_too_large ->
       (try
-         let r = resolve (`Text "Payload Too Large" |> status 413) in
-         write_response flow r;
+         send_refusal 413 "Payload Too Large";
          do_close ()
        with _ -> (try do_close () with _ -> ()))
   | Headers_too_large ->
       (try
-         let r = resolve (`Text "Request Header Fields Too Large" |> status 431) in
-         write_response flow r;
+         send_refusal 431 "Request Header Fields Too Large";
          do_close ()
        with _ -> (try do_close () with _ -> ()))
   | Eio.Io _ -> (try do_close () with _ -> ())
@@ -1823,7 +1827,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       | Some dom when port = 443 ->
           let http80_addr = `Tcp (Eio.Net.Ipaddr.V4.any, 80) in
           let http80_socket =
-            Eio.Net.listen net ~sw ~backlog:128 ~reuse_addr:true http80_addr
+            Eio.Net.listen net ~sw ~backlog:1024 ~reuse_addr:true http80_addr
           in
           Eio.Fiber.fork ~sw (fun () ->
             let rec accept_loop () =
@@ -1886,12 +1890,12 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
         if conn_acquire ip then
           Fun.protect ~finally:(fun () -> conn_release ip) (fun () ->
             inner_handler flow addr)
-        else
-          try
-            let r = resolve (`Text "Service Unavailable" |> status 503) in
-            let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
-            write_response flow r
-          with _ -> ()
+        else begin
+          Log.log ~level:"warn" "connection limit reached for %s" ip;
+          let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
+          send_refusal ~extra_headers:[("Retry-After", "1")] flow 503
+            "Service Unavailable"
+        end
       in
       Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
         serve
@@ -1901,7 +1905,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       Eio.Domain_manager.run (Env.domain_mgr ()) (fun () ->
         Eio.Switch.run @@ fun io_sw ->
         match
-          try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:128 ~reuse_addr:true addr)
+          try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:1024 ~reuse_addr:true addr)
           with exn -> Error exn
         with
         | Error exn -> Eio.Promise.resolve listening_r (Error exn)
@@ -1988,7 +1992,7 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
     Eio.Domain_manager.run (Env.domain_mgr ()) (fun () ->
       Eio.Switch.run @@ fun io_sw ->
       match
-        try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:128 ~reuse_addr:true addr)
+        try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:1024 ~reuse_addr:true addr)
         with exn -> Error exn
       with
       | Error exn -> Eio.Promise.resolve listening_r (Error exn)
