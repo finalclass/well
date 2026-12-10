@@ -299,8 +299,8 @@ let _db_open ?(uri = false) filename =
 
 type reentrant_mutex = {
   state_mutex : Mutex.t;
-  std_mutex : Mutex.t;
-  eio_mutex : Eio.Mutex.t;
+  std_cond : Condition.t;
+  eio_waiters : unit Eio.Promise.u Queue.t;
   mutable owner : lock_owner option;
   mutable depth : int;
 }
@@ -314,8 +314,8 @@ let _next_lock_owner = Atomic.make 1
 
 let _reentrant_mutex () =
   { state_mutex = Mutex.create ();
-    std_mutex = Mutex.create ();
-    eio_mutex = Eio.Mutex.create ();
+    std_cond = Condition.create ();
+    eio_waiters = Queue.create ();
     owner = None;
     depth = 0 }
 
@@ -326,80 +326,67 @@ let _current_lock_owner () =
     | None ->
       let token = Atomic.fetch_and_add _next_lock_owner 1 in
       Fiber_owner token, Eio.Fiber.with_binding _lock_owner_key token, true
-  with
-  | _ -> Domain_owner (Domain.self ()), (fun f -> f ()), false
+  with Effect.Unhandled _ ->
+    Domain_owner (Domain.self ()), (fun f -> f ()), false
 
-let _unlock_owned lock self =
-  Mutex.lock lock.state_mutex;
-  Fun.protect
-    ~finally:(fun () -> Mutex.unlock lock.state_mutex)
-    (fun () ->
-      match lock.owner with
-      | Some owner when owner = self ->
-        lock.depth <- lock.depth - 1;
-        lock.depth = 0
-      | _ ->
-        invalid_arg "Well.Db: unlock from non-owner context")
+let _acquire_reentrant_lock lock self use_eio =
+  let rec loop () =
+    Mutex.lock lock.state_mutex;
+    match lock.owner with
+    | None ->
+        lock.owner <- Some self;
+        lock.depth <- 1;
+        Mutex.unlock lock.state_mutex
+    | Some owner when owner = self ->
+        lock.depth <- lock.depth + 1;
+        Mutex.unlock lock.state_mutex
+    | Some _ ->
+        if use_eio then begin
+          let p, r = Eio.Promise.create () in
+          Queue.push r lock.eio_waiters;
+          Mutex.unlock lock.state_mutex;
+          Eio.Promise.await p;
+          loop ()
+        end else begin
+          (try Condition.wait lock.std_cond lock.state_mutex
+           with exn ->
+             Mutex.unlock lock.state_mutex;
+             raise exn);
+          Mutex.unlock lock.state_mutex;
+          loop ()
+        end
+  in
+  loop ()
 
-let _clear_owner lock =
-  lock.owner <- None
+let _release_reentrant_lock lock self =
+  let waiters_to_wake =
+    Mutex.lock lock.state_mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock lock.state_mutex)
+      (fun () ->
+        match lock.owner with
+        | Some owner when owner = self ->
+            lock.depth <- lock.depth - 1;
+            if lock.depth = 0 then begin
+              lock.owner <- None;
+              Condition.broadcast lock.std_cond;
+              let acc = ref [] in
+              while not (Queue.is_empty lock.eio_waiters) do
+                acc := Queue.pop lock.eio_waiters :: !acc
+              done;
+              !acc
+            end else []
+        | _ -> invalid_arg "Well.Db: unlock from non-owner context")
+  in
+  List.iter (fun r -> Eio.Promise.resolve r ()) waiters_to_wake
 
 let _with_reentrant_lock lock f =
   let self, bind_owner, use_eio = _current_lock_owner () in
   bind_owner @@ fun () ->
-  Mutex.lock lock.state_mutex;
-  match lock.owner with
-  | Some owner when owner = self ->
-    lock.depth <- lock.depth + 1;
-    Mutex.unlock lock.state_mutex;
-    Fun.protect
-      ~finally:(fun () -> ignore (_unlock_owned lock self))
-      f
-  | _ ->
-    Mutex.unlock lock.state_mutex;
-    if use_eio then begin
-      Eio.Mutex.lock lock.eio_mutex;
-      Mutex.lock lock.state_mutex;
-      (try
-         lock.owner <- Some self;
-         lock.depth <- 1;
-         Mutex.unlock lock.state_mutex
-       with exn ->
-         Mutex.unlock lock.state_mutex;
-         Eio.Mutex.unlock lock.eio_mutex;
-         raise exn);
-      Fun.protect
-        ~finally:(fun () ->
-          if _unlock_owned lock self then begin
-            Mutex.lock lock.state_mutex;
-            Fun.protect
-              ~finally:(fun () -> Mutex.unlock lock.state_mutex)
-              (fun () -> _clear_owner lock);
-            Eio.Mutex.unlock lock.eio_mutex
-          end)
-        f
-    end else begin
-      Mutex.lock lock.std_mutex;
-      Mutex.lock lock.state_mutex;
-      (try
-         lock.owner <- Some self;
-         lock.depth <- 1;
-         Mutex.unlock lock.state_mutex
-       with exn ->
-         Mutex.unlock lock.state_mutex;
-         Mutex.unlock lock.std_mutex;
-         raise exn);
-      Fun.protect
-        ~finally:(fun () ->
-          if _unlock_owned lock self then begin
-            Mutex.lock lock.state_mutex;
-            Fun.protect
-              ~finally:(fun () -> Mutex.unlock lock.state_mutex)
-              (fun () -> _clear_owner lock);
-            Mutex.unlock lock.std_mutex
-          end)
-        f
-    end
+  _acquire_reentrant_lock lock self use_eio;
+  Fun.protect
+    ~finally:(fun () -> _release_reentrant_lock lock self)
+    f
 
 let once f =
   let done_ = Atomic.make false in
@@ -498,15 +485,15 @@ let with_conn pool f =
      raise exn);
   let idx = Atomic.fetch_and_add pool.next 1 mod Array.length pool.conns in
   let conn = pool.conns.(idx) in
-  _with_reentrant_lock conn.mutex (fun () ->
-    Fun.protect
-      ~finally:(fun () ->
+  Fun.protect
+    ~finally:(fun () ->
       Mutex.lock pool.mutex;
       pool.active <- pool.active - 1;
       if pool.active = 0 then
         Condition.broadcast pool.cond;
       Mutex.unlock pool.mutex)
-      (fun () -> f conn.db))
+    (fun () ->
+      _with_reentrant_lock conn.mutex (fun () -> f conn.db))
 
 (** Close all connections in the pool after waiting for leased handles. *)
 let close_pool pool =
@@ -699,15 +686,15 @@ let with_well_db f =
        Mutex.unlock _well_mu;
        raise exn)
   in
-  _with_reentrant_lock conn.mutex (fun () ->
-    Fun.protect
-      ~finally:(fun () ->
+  Fun.protect
+    ~finally:(fun () ->
       Mutex.lock _well_mu;
       _well_active := !_well_active - 1;
       if !_well_active = 0 then
         Condition.broadcast _well_cond;
       Mutex.unlock _well_mu)
-      (fun () -> f conn.db))
+    (fun () ->
+      _with_reentrant_lock conn.mutex (fun () -> f conn.db))
 
 (* ── Query helpers ────────────────────────────────────────────────── *)
 
