@@ -59,13 +59,33 @@ let await_until ~timeout cond =
   cond ()
 
 let test_invalid_config () =
-  let rejected =
-    try
-      Well.max_concurrent_requests (-1);
-      false
-    with Invalid_argument _ -> true
+  let check_invalid name f =
+    let rejected =
+      try
+        f ();
+        false
+      with Invalid_argument _ -> true
+    in
+    check name rejected
   in
-  check "negative max_concurrent_requests raises Invalid_argument" rejected
+  check_invalid "negative max_concurrent_requests raises Invalid_argument"
+    (fun () -> Well.max_concurrent_requests (-1));
+  check_invalid "negative max_connections raises Invalid_argument"
+    (fun () -> Well.max_connections (-1));
+  check_invalid "negative max_connections_per_ip raises Invalid_argument"
+    (fun () -> Well.max_connections_per_ip (-1));
+  let saved_conn = !Well._max_connections in
+  let saved_per_ip = !Well._max_connections_per_ip in
+  Fun.protect
+    ~finally:(fun () ->
+      Well._max_connections := saved_conn;
+      Well._max_connections_per_ip := saved_per_ip)
+    (fun () ->
+      Well.max_connections 0;
+      Well.max_connections_per_ip 0;
+      check "max_connections 0 disables global limit" (!Well._max_connections = 0);
+      check "max_connections_per_ip 0 disables per-IP limit"
+        (!Well._max_connections_per_ip = 0))
 
 exception Test_done
 
@@ -1084,7 +1104,7 @@ let test_write_timeout_and_oversized_header_431 () =
               (closed && dt >= 0.15 && dt < 2.0))))
 
 let serve_burst ~port ~max_per_ip ~delay_ms =
-  if max_per_ip > 0 then Well.max_connections_per_ip max_per_ip;
+  if max_per_ip >= 0 then Well.max_connections_per_ip max_per_ip;
   Well.post "/burst/rpc" (fun req ->
     if delay_ms > 0 then Well.Env.sleep (float_of_int delay_ms /. 1000.0);
     Well.text (Printf.sprintf "ok:%d" (String.length req.body)));
@@ -1101,14 +1121,25 @@ let available_ephemeral_port net =
   | `Tcp (_, port) -> port
   | `Unix _ -> failwith "expected TCP socket"
 
-let with_burst_server ~max_per_ip ~delay_ms f =
+let with_burst_server ?(toml = "") ~max_per_ip ~delay_ms f =
   Eio_main.run @@ fun env ->
   let dir = Filename.temp_dir "well-burst-200" "" in
   let cwd = Eio.Path.(Eio.Stdenv.fs env / dir) in
+  if toml <> "" then begin
+    let oc = open_out_bin (Filename.concat dir "well.toml") in
+    Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc toml)
+  end;
+  let log_path = Filename.concat dir "server.log" in
   let executable =
     if Filename.is_relative Sys.executable_name then
       Filename.concat (Sys.getcwd ()) Sys.executable_name
     else Sys.executable_name
+  in
+  let read_log () =
+    try
+      let ic = open_in_bin log_path in
+      Fun.protect ~finally:(fun () -> close_in ic) (fun () -> In_channel.input_all ic)
+    with _ -> ""
   in
   Fun.protect
     ~finally:(fun () -> try Eio.Path.rmtree cwd with _ -> ())
@@ -1117,8 +1148,13 @@ let with_burst_server ~max_per_ip ~delay_ms f =
       let net = Eio.Stdenv.net env in
       let clock = Eio.Stdenv.mono_clock env in
       let port = available_ephemeral_port net in
+      let log_sink =
+        Eio.Path.open_out ~sw ~create:(`Or_truncate 0o644)
+          Eio.Path.(cwd / "server.log")
+      in
       let server =
-        Eio.Process.spawn ~sw ~cwd (Eio.Stdenv.process_mgr env)
+        Eio.Process.spawn ~sw ~cwd ~stdout:log_sink ~stderr:log_sink
+          (Eio.Stdenv.process_mgr env)
           [
             executable;
             "--burst-server";
@@ -1158,7 +1194,7 @@ let with_burst_server ~max_per_ip ~delay_ms f =
            with _ -> ()))
         (fun () ->
           await_ready 250;
-          f net port))
+          f net clock port read_log))
 
 let read_http_response_with_headers reader =
   let status_line = Eio.Buf_read.line reader in
@@ -1196,17 +1232,24 @@ let read_http_response_with_headers reader =
   let body = if len > 0 then Eio.Buf_read.take len reader else "" in
   (status_line, hdrs, body)
 
-let send_burst_post net port body =
+let send_burst_post ?(split_body_delay_s = 0.0) ?clock net port body =
   let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
-  let req =
+  let head =
     Printf.sprintf
-      "POST /burst/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
-      (String.length body) body
+      "POST /burst/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+      (String.length body)
   in
   try
     Eio.Switch.run @@ fun sw ->
     let flow = Eio.Net.connect ~sw net addr in
-    Eio.Flow.copy_string req flow;
+    if split_body_delay_s > 0.0 then begin
+      Eio.Flow.copy_string head flow;
+      (match clock with
+       | Some c -> Eio.Time.Mono.sleep c split_body_delay_s
+       | None -> ());
+      Eio.Flow.copy_string body flow
+    end else
+      Eio.Flow.copy_string (head ^ body) flow;
     let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
     let status, hdrs, resp_body = read_http_response_with_headers reader in
     Ok (status, hdrs, resp_body)
@@ -1220,11 +1263,24 @@ let has_header hdrs name value =
       String.lowercase_ascii k = name && String.lowercase_ascii v = value)
     hdrs
 
+let count_substring ~needle haystack =
+  let nlen = String.length needle in
+  let hlen = String.length haystack in
+  if nlen = 0 || hlen < nlen then 0
+  else
+    let rec loop idx acc =
+      if idx > hlen - nlen then acc
+      else if String.sub haystack idx nlen = needle then
+        loop (idx + nlen) (acc + 1)
+      else loop (idx + 1) acc
+    in
+    loop 0 0
+
 let test_burst_200_concurrent_connections () =
   let n = 200 in
   let body_default = String.make 256 'a' in
   let expected_body = Printf.sprintf "ok:%d" (String.length body_default) in
-  with_burst_server ~max_per_ip:0 ~delay_ms:30 (fun net port ->
+  with_burst_server ~max_per_ip:(-1) ~delay_ms:30 (fun net _clock port _read_log ->
     let results = Array.make n (Error "not run") in
     Eio.Switch.run (fun sw ->
       for i = 0 to n - 1 do
@@ -1242,14 +1298,33 @@ let test_burst_200_concurrent_connections () =
       results;
     check "200 concurrent connections (default limits): all 200 succeed with 200 OK"
       (!ok_200 = n && !err_503 = 0 && !transport_err = 0));
+  let zero_toml = "[well]\nmax_connections = 0\nmax_connections_per_ip = 0\n" in
+  with_burst_server ~toml:zero_toml ~max_per_ip:(-1) ~delay_ms:30
+    (fun net _clock port _read_log ->
+      let results = Array.make n (Error "not run") in
+      Eio.Switch.run (fun sw ->
+        for i = 0 to n - 1 do
+          Eio.Fiber.fork ~sw (fun () ->
+            results.(i) <- send_burst_post net port body_default)
+        done);
+      let ok_200 = ref 0 in
+      let other = ref 0 in
+      Array.iter
+        (function
+          | Ok ("HTTP/1.1 200 OK", _, b) when b = expected_body -> incr ok_200
+          | _ -> incr other)
+        results;
+      check "well.toml max_connections=0 and max_connections_per_ip=0 disable limits (200/200 OK)"
+        (!ok_200 = n && !other = 0));
   let body_limited = String.make 2048 'b' in
   let expected_limited = Printf.sprintf "ok:%d" (String.length body_limited) in
-  with_burst_server ~max_per_ip:40 ~delay_ms:80 (fun net port ->
+  with_burst_server ~max_per_ip:40 ~delay_ms:80 (fun net clock port read_log ->
     let results = Array.make n (Error "not run") in
     Eio.Switch.run (fun sw ->
       for i = 0 to n - 1 do
         Eio.Fiber.fork ~sw (fun () ->
-          results.(i) <- send_burst_post net port body_limited)
+          results.(i) <-
+            send_burst_post ~split_body_delay_s:0.015 ~clock net port body_limited)
       done);
     let ok_200 = ref 0 in
     let valid_503 = ref 0 in
@@ -1267,6 +1342,12 @@ let test_burst_200_concurrent_connections () =
       (!transport_err = 0 && !ok_200 + !valid_503 = n);
     check "200 concurrent connections (per-IP cap 40): mixes 200 OK and clean 503 Retry-After"
       (!ok_200 > 0 && !valid_503 > 0);
+    let warn_count =
+      count_substring ~needle:"connection limit reached for 127.0.0.1"
+        (read_log ())
+    in
+    check "connection limit warning log is rate-limited during burst"
+      (warn_count >= 1 && warn_count <= 3);
     let after = send_burst_post net port body_limited in
     check "per-IP connection slots recover after 200-connection burst"
       (match after with

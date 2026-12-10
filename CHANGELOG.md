@@ -24,10 +24,14 @@
   Unavailable` with `Retry-After: 1` and `Connection: close` when exhausted.
   Default `Well.max_connections_per_ip` is raised from `100` to `1000`
   (configurable via `well.max_connections_per_ip`, alongside
-  `well.max_connections`), listen backlog is `1024`, and connection-limit
-  rejections log a warning and perform a clean HTTP `503` + `Retry-After: 1` +
-  `Connection: close` half-close/drain to avoid TCP `RST` errors on burst
-  clients.
+  `well.max_connections`, default `10000`; `0` disables either limit, matching
+  the other limit keys). Behind a reverse proxy where all traffic arrives from
+  one peer IP, `max_connections_per_ip` acts as a global in-flight connection
+  cap and should be configured explicitly. Listen backlog is `1024`, and
+  connection-limit rejections emit a rate-limited warning (at most once per IP
+  per second with a suppressed count) and perform a clean HTTP `503` +
+  `Retry-After: 1` + `Connection: close` half-close and bounded drain (64 KiB /
+  100 ms) to avoid TCP `RST` errors on burst clients.
 - **14-day CAP metrics retention with hourly rollup and resilient `well.sqlite` contention handling.**
   `Well.Metrics` retains minute-level aggregates for ~25 hours and atomically
   rolls older complete hours into `WITHOUT ROWID` hourly tables up to

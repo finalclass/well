@@ -92,6 +92,21 @@ Dev mode (no TLS, localhost:4000) remains the default:
 let () = Well.run ()
 ```
 
+## Connection limits & reverse proxies
+
+`well.max_connections` (default `10000`) and `well.max_connections_per_ip`
+(default `1000`) can be set in `well.toml` or via `Well.max_connections` /
+`Well.max_connections_per_ip`. Setting either to `0` disables that limit
+(consistent with `well.max_concurrent_requests`, `well.max_body_memory`, and
+`well.max_pending_requests`).
+
+When running Well behind a reverse proxy (e.g. Caddy or nginx on `127.0.0.1`),
+every incoming TCP connection shares the proxy's peer IP, so
+`max_connections_per_ip` effectively acts as a **global limit on in-flight
+connections** for all users combined. Configure `well.max_connections_per_ip`
+explicitly in `well.toml` to match your expected peak concurrency (or set `0`
+if the proxy enforces connection limits itself).
+
 ## CLI
 
 ```bash

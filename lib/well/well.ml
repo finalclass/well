@@ -593,9 +593,9 @@ let ws_max_frame_size n =
 (* ── Connection limits ────────────────────────────────────────────── *)
 
 let _max_connections =
-  ref (max 1 (Config.get_int ~default:10_000 "well.max_connections"))
+  ref (max 0 (Config.get_int ~default:10_000 "well.max_connections"))
 let _max_connections_per_ip =
-  ref (max 1 (Config.get_int ~default:1_000 "well.max_connections_per_ip"))
+  ref (max 0 (Config.get_int ~default:1_000 "well.max_connections_per_ip"))
 let _max_requests_per_connection = ref 1_000
 let _max_concurrent_requests =
   ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
@@ -606,12 +606,14 @@ let _max_pending_requests =
 let _body_memory_used = Atomic.make 0
 let _pending_requests = Atomic.make 0
 
+(** Set the global concurrent connection limit ([0] disables the limit). Default is 10_000. *)
 let max_connections n =
-  if n < 1 then invalid_arg "Well.max_connections: must be positive";
+  if n < 0 then invalid_arg "Well.max_connections: must be non-negative";
   _max_connections := n
 
+(** Set the concurrent connection limit per client IP ([0] disables the limit). Default is 1_000. Behind a reverse proxy, all traffic arrives from one peer IP so this acts as a global in-flight connection cap. *)
 let max_connections_per_ip n =
-  if n < 1 then invalid_arg "Well.max_connections_per_ip: must be positive";
+  if n < 0 then invalid_arg "Well.max_connections_per_ip: must be non-negative";
   _max_connections_per_ip := n
 
 let max_requests_per_connection n =
@@ -654,12 +656,14 @@ let ip_of_addr addr =
   | _ -> "unknown"
 
 let conn_acquire ip =
-  if Atomic.get _conn_count >= !_max_connections then false
+  let max_conn = !_max_connections in
+  if max_conn > 0 && Atomic.get _conn_count >= max_conn then false
   else begin
+    let max_per_ip = !_max_connections_per_ip in
     Mutex.lock _ip_conn_mu;
     let allowed = Fun.protect ~finally:(fun () -> Mutex.unlock _ip_conn_mu) (fun () ->
       let cur = match Hashtbl.find_opt _ip_conn_store ip with Some n -> n | None -> 0 in
-      if cur >= !_max_connections_per_ip then false
+      if max_per_ip > 0 && cur >= max_per_ip then false
       else begin
         Hashtbl.replace _ip_conn_store ip (cur + 1);
         true
@@ -677,6 +681,34 @@ let conn_release ip =
     | Some n when n <= 1 -> Hashtbl.remove _ip_conn_store ip
     | Some n -> Hashtbl.replace _ip_conn_store ip (n - 1)
     | None -> ())
+
+let _conn_limit_log_store : (string, float * int) Hashtbl.t = Hashtbl.create 64
+let _conn_limit_log_mu = Mutex.create ()
+
+let log_conn_limit_rejected ip =
+  let now = Unix.gettimeofday () in
+  let emit =
+    Mutex.lock _conn_limit_log_mu;
+    Fun.protect ~finally:(fun () -> Mutex.unlock _conn_limit_log_mu) (fun () ->
+      if Hashtbl.length _conn_limit_log_store > 4096 then
+        Hashtbl.clear _conn_limit_log_store;
+      match Hashtbl.find_opt _conn_limit_log_store ip with
+      | Some (last_ts, suppressed) when now -. last_ts < 1.0 ->
+          Hashtbl.replace _conn_limit_log_store ip (last_ts, suppressed + 1);
+          None
+      | Some (_, suppressed) ->
+          Hashtbl.replace _conn_limit_log_store ip (now, 0);
+          Some suppressed
+      | None ->
+          Hashtbl.replace _conn_limit_log_store ip (now, 0);
+          Some 0)
+  in
+  match emit with
+  | None -> ()
+  | Some 0 -> Log.log ~level:"warn" "connection limit reached for %s" ip
+  | Some suppressed ->
+      Log.log ~level:"warn"
+        "connection limit reached for %s (%d more suppressed)" ip suppressed
 
 (* ── Periodic tasks (Well.every) ───────────────────────────────────── *)
 
@@ -1891,7 +1923,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
           Fun.protect ~finally:(fun () -> conn_release ip) (fun () ->
             inner_handler flow addr)
         else begin
-          Log.log ~level:"warn" "connection limit reached for %s" ip;
+          log_conn_limit_rejected ip;
           let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
           send_refusal ~extra_headers:[("Retry-After", "1")] flow 503
             "Service Unavailable"
