@@ -69,7 +69,7 @@ export async function snapshotWell() {
       'opam-version: "2.0"',
       'synopsis: "Well W3 snapshot"',
       "depends: [",
-      '  "ocaml" {>= "5.4"} "dune" "yojson" "sqlite3" "eio" "eio_main"',
+      '  "ocaml" {>= "5.4"} "dune" "yojson" "sqlite3" "eio" {>= "1.6" & < "1.7"} "eio_main"',
       '  "tls-eio" "x509" "mirage-crypto-pk" "digestif" "base64" "zarith"',
       '  "ppxlib" "ppx_deriving" "ppx_deriving_yojson" "otoml" "camlzip"',
       '  "js_of_ocaml" "js_of_ocaml-compiler" "js_of_ocaml-ppx" "mlx"',

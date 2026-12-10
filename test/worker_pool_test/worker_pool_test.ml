@@ -1029,9 +1029,12 @@ let test_dg_heavy_cpu_alongside_fast_on_two_domains () =
 
 let test_write_timeout_and_oversized_header_431 () =
   let big_reply = String.make (16 * 1024 * 1024) 'R' in
+  let big_handler_entered = Atomic.make false in
   Well.request_timeout 0.25;
   Well.get "/reg/ok" (fun _ -> Well.text "ok");
-  Well.get "/reg/big-reply" (fun _ -> Well.text big_reply);
+  Well.get "/reg/big-reply" (fun _ ->
+    Atomic.set big_handler_entered true;
+    Well.text big_reply);
   Fun.protect
     ~finally:(fun () -> Well.request_timeout 30.0)
     (fun () ->
@@ -1067,9 +1070,18 @@ let test_write_timeout_and_oversized_header_431 () =
             Unix.connect sock (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
             let req = "GET /reg/big-reply HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" in
             ignore (Unix.write_substring sock req 0 (String.length req));
-            check "server closes stalled buffered response write after request_timeout"
+            check "stalled connection accepted and big-reply handler started (active_connections > 0)"
               (await_until ~timeout:2.0 (fun () ->
-                Atomic.get Well.Telemetry.active_connections = 0)))))
+                Atomic.get big_handler_entered
+                && Atomic.get Well.Telemetry.active_connections > 0));
+            let t_write = Unix.gettimeofday () in
+            let closed =
+              await_until ~timeout:2.0 (fun () ->
+                Atomic.get Well.Telemetry.active_connections = 0)
+            in
+            let dt = Unix.gettimeofday () -. t_write in
+            check "server closes stalled buffered response write after request_timeout"
+              (closed && dt >= 0.15 && dt < 2.0))))
 
 let () =
   test_invalid_config ();
