@@ -1,3 +1,4 @@
 (test
  (name cmd_effects_test)
- (libraries well.web.component_access well.test))
+ (modes js)
+ (libraries well.web.component_access))

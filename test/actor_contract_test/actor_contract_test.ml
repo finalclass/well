@@ -159,7 +159,10 @@ let () =
           let reports = read_file (Filename.concat out "ocaml_data/reports.ml") in
           expect reports |> to_contain "v.reporter_id";
           expect reports |> to_contain "v.subject";
-          expect reports |> to_contain "`List";
+          expect reports |> to_contain "Buffer.add_char buf '['";
+          expect reports |> to_contain "Drut_runtime.dec_struct 2 wire";
+          expect reports |> to_contain "arr.(0)";
+          expect reports |> to_contain "arr.(1)";
           let desc = Yojson.Safe.from_file (Filename.concat out "descriptor.json") in
           let fields_of name =
             match desc with

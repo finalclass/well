@@ -35,14 +35,14 @@ let get_bool (src : value) (path : string) : bool =
 let get_value (src : value) (path : string) : value =
   get_path src path
 
-let window : < .. > Js.t = Js.Unsafe.(global)
+let window () : < .. > Js.t = Js.Unsafe.(global)
 
 class type document_t = object
   method querySelector : Js.js_string Js.t -> element Js.opt Js.meth
 end
 
-let document : document_t Js.t =
-  Js.Unsafe.coerce (Js.Unsafe.get window (Js.string "document"))
+let document () : document_t Js.t =
+  Js.Unsafe.coerce (Js.Unsafe.get (window ()) (Js.string "document"))
 
 let js_escape_single_quoted (s : string) : string =
   let buf = Buffer.create (String.length s + 8) in
@@ -71,9 +71,9 @@ let register_element
   let disconnect_name = "__bridge_on_disconnect_" ^ tag_name in
   let attr_change_name = "__bridge_on_attr_" ^ tag_name in
   let prop_set_name = "__bridge_on_prop_" ^ tag_name in
-  Js.Unsafe.set window (Js.string connect_name)
+  Js.Unsafe.set (window ()) (Js.string connect_name)
     (Js.Unsafe.inject (Js.wrap_callback on_connect));
-  Js.Unsafe.set window (Js.string disconnect_name)
+  Js.Unsafe.set (window ()) (Js.string disconnect_name)
     (Js.Unsafe.inject (Js.wrap_callback on_disconnect));
   (match on_attribute_change with
    | None -> ()
@@ -96,7 +96,7 @@ let register_element
        in
        f el ~name:(Js.to_string name) ~old_value ~new_value
      in
-     Js.Unsafe.set window (Js.string attr_change_name)
+     Js.Unsafe.set (window ()) (Js.string attr_change_name)
        (Js.Unsafe.inject (Js.wrap_callback cb)));
   (match on_property_set with
    | None -> ()
@@ -104,7 +104,7 @@ let register_element
      let cb (el : element) (name : Js.js_string Js.t) (value : value) : unit =
        f el ~name:(Js.to_string name) ~value
      in
-     Js.Unsafe.set window (Js.string prop_set_name)
+     Js.Unsafe.set (window ()) (Js.string prop_set_name)
        (Js.Unsafe.inject (Js.wrap_callback cb)));
   let observed_js =
     observed_attributes
@@ -157,7 +157,7 @@ let register_element
   Js.Unsafe.eval_string code
 
 let find_element ~(selector : string) : element option =
-  Js.Opt.to_option (document##querySelector (Js.string selector))
+  Js.Opt.to_option ((document ())##querySelector (Js.string selector))
 
 let set_text (el : element) (text : string) : unit =
   let node : < textContent : Js.js_string Js.t Js.prop > Js.t =
@@ -178,7 +178,7 @@ let dispatch_event
        ; ("bubbles", Js.Unsafe.inject Js._true)
        ; ("composed", Js.Unsafe.inject Js._true) |]
   in
-  let ctor = Js.Unsafe.(get window (Js.string "CustomEvent")) in
+  let ctor = Js.Unsafe.(get (window ()) (Js.string "CustomEvent")) in
   let ev =
     Js.Unsafe.new_obj ctor
       [| Js.Unsafe.inject (Js.string name); Js.Unsafe.inject opts |]
@@ -190,13 +190,13 @@ let dispatch_event
 
 let request_animation_frame (cb : (float -> unit) fn) : unit =
   let win : < requestAnimationFrame : (float -> unit) Js.callback -> int Js.meth > Js.t =
-    Js.Unsafe.coerce window
+    Js.Unsafe.coerce (window ())
   in
   let _ : int = win##requestAnimationFrame (Obj.obj cb : (float -> unit) Js.callback) in
   ()
 
 let ws_engine () : Js.Unsafe.any =
-  Js.Unsafe.get window (Js.string "__well_ws")
+  Js.Unsafe.get (window ()) (Js.string "__well_ws")
 
 let subscribe_channel
     ~(channel : string)
@@ -239,15 +239,15 @@ let is_svg_tag = function
 
 let create_element (tag_name : string) : element =
   if is_svg_tag tag_name then
-    Js.Unsafe.meth_call document "createElementNS"
+    Js.Unsafe.meth_call (document ()) "createElementNS"
       [| Js.Unsafe.inject (Js.string svg_ns)
        ; Js.Unsafe.inject (Js.string tag_name) |]
   else
-    Js.Unsafe.meth_call document "createElement"
+    Js.Unsafe.meth_call (document ()) "createElement"
       [| Js.Unsafe.inject (Js.string tag_name) |]
 
 let create_text_node (text : string) : element =
-  Js.Unsafe.meth_call document "createTextNode"
+  Js.Unsafe.meth_call (document ()) "createTextNode"
     [| Js.Unsafe.inject (Js.string text) |]
 
 let child_nodes (el : element) : element list =
