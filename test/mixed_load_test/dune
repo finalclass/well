@@ -1,0 +1,3 @@
+(test
+ (name mixed_load_test)
+ (libraries well well.cap eio eio_main unix sqlite3 yojson))
