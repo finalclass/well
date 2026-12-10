@@ -675,16 +675,15 @@ let conn_release ip =
 
 (* ── Periodic tasks (Well.every) ───────────────────────────────────── *)
 
-let _pending_every : (string * float * (unit -> unit)) list ref = ref []
+let _pending_every : (string * float * bool * (unit -> unit)) list ref = ref []
 
-(** Run a function periodically on a background fiber. Starts when [Well.run] is called. *)
-let every ~name ~sleep fn =
-  _pending_every := (name, sleep, fn) :: !_pending_every
+let every ?(in_pool = false) ~name ~sleep fn =
+  _pending_every := (name, sleep, in_pool, fn) :: !_pending_every
 
 let _start_every ~sw ~run_every =
   let specs = List.rev !_pending_every in
   _pending_every := [];
-  List.iter (fun (name, sleep_s, fn) ->
+  List.iter (fun (name, sleep_s, in_pool, fn) ->
     Eio.Fiber.fork ~sw (fun () ->
       Log.log "periodic %s started (sleep %.1fs)" name sleep_s;
       let run () =
@@ -694,8 +693,11 @@ let _start_every ~sw ~run_every =
         | exn ->
           Log.log ~level:"error" "periodic %s: %s" name (Printexc.to_string exn)
       in
+      let step () =
+        if in_pool then run_every run else run ()
+      in
       let rec loop () =
-        match Drain.admit (fun () -> run_every run) with
+        match Drain.admit step with
         | None -> ()
         | Some () ->
           Env.sleep sleep_s;
@@ -1308,9 +1310,9 @@ let handle_connection flow addr =
   handle_connection_with ~dispatcher:direct_dispatcher flow addr
 
 let handle_tls_connection_with ~dispatcher tls_cfg flow addr =
-  enable_tcp_nodelay flow;
-  let tls_flow =
-    dispatcher.run_background (fun () ->
+  dispatcher.run_background (fun () ->
+    enable_tcp_nodelay flow;
+    let tls_flow =
       try Some (Tls_eio.server_of_flow tls_cfg flow)
       with
       | Tls_eio.Tls_alert a ->
@@ -1320,11 +1322,11 @@ let handle_tls_connection_with ~dispatcher tls_cfg flow addr =
       | Tls_eio.Tls_failure f ->
           Log.log ~level:"error" "TLS failure: %s"
             (Tls.Engine.string_of_failure f);
-          None)
-  in
-  match tls_flow with
-  | None -> Eio.Flow.close flow
-  | Some tls -> handle_connection_with ~dispatcher tls addr
+          None
+    in
+    match tls_flow with
+    | None -> Eio.Flow.close flow
+    | Some tls -> handle_connection_with ~dispatcher tls addr)
 
 let handle_tls_connection tls_cfg flow addr =
   handle_tls_connection_with ~dispatcher:direct_dispatcher tls_cfg flow addr

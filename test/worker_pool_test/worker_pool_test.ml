@@ -547,48 +547,79 @@ let unix_get port path =
       in
       loop ())
 
+type _ Effect.t += Dummy_unhandled : unit Effect.t
+
 let test_every_and_main_domain_cpu_do_not_block_http () =
+  let main_dom = Domain.self () in
+  let default_every_dom = Atomic.make None in
+  let pool_every_dom = Atomic.make None in
   let tick_entered = Atomic.make false in
   let stop_tick = Atomic.make false in
+  let calls = ref 0 in
+  let unhandled_propagated =
+    try
+      Well.Middleware.with_request_id "rid-once" (fun () ->
+        incr calls;
+        Effect.perform Dummy_unhandled);
+      false
+    with Effect.Unhandled _ -> true
+  in
+  check "with_request_id outside Eio propagates Effect.Unhandled without re-running f"
+    (unhandled_propagated && !calls = 1);
   Well.max_concurrent_requests 0;
   Well.get "/io/fast" (fun _ -> Well.text "fast");
-  Well.every ~name:"cpu-hog-test" ~sleep:0.05 (fun () ->
+  Well.every ~name:"main-dom-every" ~sleep:0.05 (fun () ->
+    Atomic.set default_every_dom (Some (Domain.self ()));
     if not (Atomic.get stop_tick) then begin
       Atomic.set tick_entered true;
-      let deadline = Unix.gettimeofday () +. 1.0 in
+      let deadline = Unix.gettimeofday () +. 0.8 in
       while (not (Atomic.get stop_tick)) && Unix.gettimeofday () < deadline do
         Unix.sleepf 0.01
       done
     end);
+  Well.every ~in_pool:true ~name:"pool-dom-every" ~sleep:0.05 (fun () ->
+    Atomic.set pool_every_dom (Some (Domain.self ())));
   run_with_server ~workers:2 (fun port ->
-    let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
-    check "Well.every CPU tick started on worker"
-      (await_until ~timeout:3.0 (fun () -> Atomic.get tick_entered));
-    let t0 = Unix.gettimeofday () in
-    let r = Well.fetch (url "/io/fast") in
-    let dt_every = Unix.gettimeofday () -. t0 in
-    check "fast request completes well under 1s while Well.every grinds CPU for 1s"
-      (r.status = 200 && r.body = "fast" && dt_every < 0.8);
-    let main_blocked = Atomic.make false in
+    let eio_calls = ref 0 in
+    let eio_unhandled =
+      try
+        Well.Middleware.with_request_id "rid-eio-once" (fun () ->
+          incr eio_calls;
+          Effect.perform Dummy_unhandled);
+        false
+      with Effect.Unhandled _ -> true
+    in
+    check "with_request_id inside Eio propagates Effect.Unhandled without re-running f"
+      (eio_unhandled && !eio_calls = 1);
     let client_res = ref None in
     let client =
       Domain.spawn (fun () ->
-        while not (Atomic.get main_blocked) do
+        let deadline = Unix.gettimeofday () +. 3.0 in
+        while (not (Atomic.get tick_entered)) && Unix.gettimeofday () < deadline do
           Unix.sleepf 0.005
         done;
         let t1 = Unix.gettimeofday () in
         let raw = unix_get port "/io/fast" in
         let dt = Unix.gettimeofday () -. t1 in
-        client_res := Some (raw, dt))
+        let during_every = not (Atomic.get stop_tick) in
+        client_res := Some (raw, dt, during_every))
     in
-    Atomic.set main_blocked true;
-    Unix.sleepf 0.8;
+    Eio.Fiber.yield ();
     Domain.join client;
     Atomic.set stop_tick true;
-    check "fast request succeeds on dedicated I/O domain while main domain blocks CPU"
+    check "default Well.every runs on main domain"
+      (match Atomic.get default_every_dom with
+       | Some d -> d = main_dom
+       | None -> false);
+    check "opt-in Well.every ~in_pool:true runs on worker domain"
+      (await_until ~timeout:3.0 (fun () ->
+        match Atomic.get pool_every_dom with
+        | Some d -> d <> main_dom
+        | None -> false));
+    check "HTTP accept and request stay responsive on I/O domain while main-domain Well.every blocks CPU"
       (match !client_res with
-       | Some (raw, dt) ->
-           String.starts_with ~prefix:"HTTP/1.1 200 OK" raw && dt < 0.6
+       | Some (raw, dt, during_every) ->
+           String.starts_with ~prefix:"HTTP/1.1 200 OK" raw && during_every && dt < 0.6
        | None -> false))
 
 let test_yielding_releases_cpu_slot () =

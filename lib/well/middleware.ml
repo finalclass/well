@@ -15,9 +15,17 @@ let current_request_id () =
   try Eio.Fiber.get _current_request_id
   with _ -> None
 
+let in_eio_fiber () =
+  try
+    ignore (Eio.Fiber.get _current_request_id);
+    true
+  with Effect.Unhandled _ -> false
+
 let with_request_id rid f =
-  try Eio.Fiber.with_binding _current_request_id rid f
-  with Effect.Unhandled _ -> f ()
+  if in_eio_fiber () then
+    Eio.Fiber.with_binding _current_request_id rid f
+  else
+    f ()
 
 let req_ctx (req : request) =
   let ctx = [("sid", String.sub req.session_id 0 (min 8 (String.length req.session_id)));
