@@ -525,9 +525,77 @@ let test_body_memory_and_pending_budgets () =
         check "pending budget released after completion"
           (after_pending.status = 200)))
 
+let unix_get port path =
+  let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Fun.protect
+    ~finally:(fun () -> try Unix.close sock with _ -> ())
+    (fun () ->
+      Unix.setsockopt_float sock Unix.SO_RCVTIMEO 5.0;
+      Unix.connect sock (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+      let req =
+        Printf.sprintf
+          "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" path
+      in
+      ignore (Unix.write_substring sock req 0 (String.length req));
+      let buf = Buffer.create 256 in
+      let chunk = Bytes.create 1024 in
+      let rec loop () =
+        match Unix.read sock chunk 0 1024 with
+        | 0 -> Buffer.contents buf
+        | n ->
+            Buffer.add_subbytes buf chunk 0 n;
+            loop ()
+      in
+      loop ())
+
+let test_every_and_main_domain_cpu_do_not_block_http () =
+  let tick_entered = Atomic.make false in
+  let stop_tick = Atomic.make false in
+  Well.max_concurrent_requests 0;
+  Well.get "/io/fast" (fun _ -> Well.text "fast");
+  Well.every ~name:"cpu-hog-test" ~sleep:0.05 (fun () ->
+    if not (Atomic.get stop_tick) then begin
+      Atomic.set tick_entered true;
+      let deadline = Unix.gettimeofday () +. 1.0 in
+      while (not (Atomic.get stop_tick)) && Unix.gettimeofday () < deadline do
+        Unix.sleepf 0.01
+      done
+    end);
+  run_with_server ~workers:2 (fun port ->
+    let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+    check "Well.every CPU tick started on worker"
+      (await_until ~timeout:3.0 (fun () -> Atomic.get tick_entered));
+    let t0 = Unix.gettimeofday () in
+    let r = Well.fetch (url "/io/fast") in
+    let dt_every = Unix.gettimeofday () -. t0 in
+    check "fast request completes well under 1s while Well.every grinds CPU for 1s"
+      (r.status = 200 && r.body = "fast" && dt_every < 0.8);
+    let main_blocked = Atomic.make false in
+    let client_res = ref None in
+    let client =
+      Domain.spawn (fun () ->
+        while not (Atomic.get main_blocked) do
+          Unix.sleepf 0.005
+        done;
+        let t1 = Unix.gettimeofday () in
+        let raw = unix_get port "/io/fast" in
+        let dt = Unix.gettimeofday () -. t1 in
+        client_res := Some (raw, dt))
+    in
+    Atomic.set main_blocked true;
+    Unix.sleepf 0.8;
+    Domain.join client;
+    Atomic.set stop_tick true;
+    check "fast request succeeds on dedicated I/O domain while main domain blocks CPU"
+      (match !client_res with
+       | Some (raw, dt) ->
+           String.starts_with ~prefix:"HTTP/1.1 200 OK" raw && dt < 0.6
+       | None -> false))
+
 let () =
   test_invalid_config ();
   test_fiber_isolated_request_id ();
+  test_every_and_main_domain_cpu_do_not_block_http ();
   test_default_pool_keepalive_and_longpoll ();
   test_configurable_concurrency_limit ();
   test_timeout_keeps_slot_until_worker_finishes ();

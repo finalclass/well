@@ -678,7 +678,7 @@ let _pending_every : (string * float * (unit -> unit)) list ref = ref []
 let every ~name ~sleep fn =
   _pending_every := (name, sleep, fn) :: !_pending_every
 
-let _start_every ~sw =
+let _start_every ~sw ~run_every =
   let specs = List.rev !_pending_every in
   _pending_every := [];
   List.iter (fun (name, sleep_s, fn) ->
@@ -692,7 +692,7 @@ let _start_every ~sw =
           Log.log ~level:"error" "periodic %s: %s" name (Printexc.to_string exn)
       in
       let rec loop () =
-        match Drain.admit run with
+        match Drain.admit (fun () -> run_every run) with
         | None -> ()
         | Some () ->
           Env.sleep sleep_s;
@@ -1612,7 +1612,16 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
     Sys.set_signal Sys.sigint (Sys.Signal_handle signal_handler);
     init_services ~sw;
     wire_cap ~disable_cap;
-    _start_every ~sw;
+    let domain_count =
+      if workers > 0 then workers
+      else max 2 (Domain.recommended_domain_count ())
+    in
+    let pool =
+      Eio.Executor_pool.create ~sw ~domain_count
+        (Env.domain_mgr ())
+    in
+    let dispatcher = make_request_dispatcher ~pool in
+    _start_every ~sw ~run_every:dispatcher.run_background;
     (try Unix.mkdir "data" 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     Service.start_socket ~sw ~net "data/well.sock";
     start_cleanup_fiber ~sw;
@@ -1660,26 +1669,12 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
         else Eio.Net.Ipaddr.V4.loopback
     in
     let addr = `Tcp (bind_addr, port) in
-    let socket =
-      Eio.Net.listen net ~sw ~backlog:128 ~reuse_addr:true addr
-    in
     _tls_active := tls_cfg <> None;
     let scheme = if !_tls_active then "https" else "http" in
     let host_str = match host with
       | Some h -> h
       | None -> if acme_mode then "0.0.0.0" else "localhost"
     in
-    let domain_count =
-      if workers > 0 then workers
-      else max 2 (Domain.recommended_domain_count ())
-    in
-    Log.log "listening on %s://%s:%d (%d workers)" scheme host_str port
-      domain_count;
-    let pool =
-      Eio.Executor_pool.create ~sw ~domain_count
-        (Env.domain_mgr ())
-    in
-    let dispatcher = make_request_dispatcher ~pool in
     let inner_handler =
       match domain with
       | Some _ ->
@@ -1708,20 +1703,35 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
         serve
     in
+    let listening_p, listening_r = Eio.Promise.create () in
     Eio.Fiber.fork ~sw (fun () ->
-      let rec accept_loop () =
-        let flow, addr = Eio.Net.accept ~sw socket in
-        Eio.Fiber.fork ~sw (fun () ->
-          try handler flow addr
-          with
-          | Eio.Cancel.Cancelled _ -> ()
-          | exn ->
-            Log.log ~level:"error" "worker error: %s"
-              (Printexc.to_string exn));
-        accept_loop ()
-      in
-      Eio.Fiber.first accept_loop (fun () -> Eio.Promise.await draining_p);
-      Eio.Net.close socket);
+      Eio.Domain_manager.run (Env.domain_mgr ()) (fun () ->
+        Eio.Switch.run @@ fun io_sw ->
+        match
+          try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:128 ~reuse_addr:true addr)
+          with exn -> Error exn
+        with
+        | Error exn -> Eio.Promise.resolve listening_r (Error exn)
+        | Ok socket ->
+            Eio.Promise.resolve listening_r (Ok ());
+            let rec accept_loop () =
+              let flow, addr = Eio.Net.accept ~sw:io_sw socket in
+              Eio.Fiber.fork ~sw:io_sw (fun () ->
+                try handler flow addr
+                with
+                | Eio.Cancel.Cancelled _ -> ()
+                | exn ->
+                  Log.log ~level:"error" "worker error: %s"
+                    (Printexc.to_string exn));
+              accept_loop ()
+            in
+            Eio.Fiber.first accept_loop (fun () -> Eio.Promise.await draining_p);
+            Eio.Net.close socket));
+    (match Eio.Promise.await listening_p with
+     | Ok () -> ()
+     | Error exn -> raise exn);
+    Log.log "listening on %s://%s:%d (%d workers)" scheme host_str port
+      domain_count;
     Eio.Promise.await shutdown_p;
     Log.log "shutting down...";
     Eio.Promise.resolve draining_r ();
@@ -1771,24 +1781,35 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   init_services ~sw;
   wire_cap ~disable_cap;
   let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, test_port) in
-  let socket =
-    Eio.Net.listen net ~sw ~backlog:128 ~reuse_addr:true addr
-  in
   let pool =
     Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
   in
   let dispatcher = make_request_dispatcher ~pool in
+  _start_every ~sw ~run_every:dispatcher.run_background;
+  let listening_p, listening_r = Eio.Promise.create () in
   Eio.Fiber.fork ~sw (fun () ->
-    let rec accept_loop () =
-      let flow, addr = Eio.Net.accept ~sw socket in
-      Eio.Fiber.fork ~sw (fun () ->
-        Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
-          (fun () ->
-            try handle_connection_with ~dispatcher flow addr
-            with _ -> ()));
-      accept_loop ()
-    in
-    accept_loop ());
+    Eio.Domain_manager.run (Env.domain_mgr ()) (fun () ->
+      Eio.Switch.run @@ fun io_sw ->
+      match
+        try Ok (Eio.Net.listen net ~sw:io_sw ~backlog:128 ~reuse_addr:true addr)
+        with exn -> Error exn
+      with
+      | Error exn -> Eio.Promise.resolve listening_r (Error exn)
+      | Ok socket ->
+          Eio.Promise.resolve listening_r (Ok ());
+          let rec accept_loop () =
+            let flow, addr = Eio.Net.accept ~sw:io_sw socket in
+            Eio.Fiber.fork ~sw:io_sw (fun () ->
+              Fun.protect ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
+                (fun () ->
+                  try handle_connection_with ~dispatcher flow addr
+                  with _ -> ()));
+            accept_loop ()
+          in
+          accept_loop ()));
+  (match Eio.Promise.await listening_p with
+   | Ok () -> ()
+   | Error exn -> raise exn);
   f test_port
 
 let list_routes () = Router.list_routes ()
