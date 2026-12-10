@@ -346,12 +346,12 @@ let init () =
     (authenticated (fun req ->
          let window = Metrics_page.normalize_window (query req "window") in
          let class_ = Metrics_page.normalize_class (query req "class") in
-         let http, flow, services, mutes = Metrics_page.gather ~window ~class_ in
+         let range, http, flow, services, mutes = Metrics_page.gather ~window ~class_ in
          page
            req
            "/_cap/metrics"
            "Metrics"
-           (Metrics_page.view req ~window ~class_ http flow services mutes) )) ;
+           (Metrics_page.view req ~window ~class_ ~range http flow services mutes) )) ;
   post
     "/_cap/metrics/mute"
     (authenticated (fun req ->

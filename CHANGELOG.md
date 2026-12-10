@@ -3,28 +3,34 @@
 ## Unreleased
 
 ### Added
-- **Dedicated I/O domain, per-request worker pool, and CPU concurrency budget.**
-  Accepted TCP connections, keep-alive waits, and HTTP header/body framing now
+- **Dedicated I/O domain, per-request worker dispatch, and opt-in CPU concurrency budget.**
+  Accepted plain HTTP connections, keep-alive waits, and bounded HTTP framing
   run on a dedicated I/O domain so neither `Well.every` periodic jobs nor
-  blocking handlers stall accept or keep-alive I/O. Periodic `Well.every`
-  bodies, HTTP handlers, TLS handshakes, WebSockets, and `Well.stream`
-  callbacks execute on worker pool domains. Active CPU handler concurrency
-  defaults to `domain_count * 8` (for example 16 on 2 workers; configurable
-  via `Well.max_concurrent_requests` or `well.max_concurrent_requests`, `0`
-  disables the cap) and releases its slot while fibers wait (automatically on
-  Eio suspension or explicitly via `Well.yielding`). Request admission is also
-  bounded before body buffering by `Well.max_body_memory` (default `256 MiB`,
-  preserving headroom for `<= 16 KiB` requests) and `Well.max_pending_requests`
-  (default `1024`), returning `503 Service Unavailable` when exhausted.
-- **14-day CAP metrics retention with hourly rollup.** `Well.Metrics` retains
-  minute-level aggregates for ~25 hours and atomically rolls older complete
-  hours into `WITHOUT ROWID` hourly tables up to `well.metrics.retention_days`
-  (default `14`, configurable via `Well.Metrics.set_retention_days`). CAP
-  `/_cap/metrics` adds full-hour-aligned `Last 7 days`, `Previous 7 days`, and
-  `Last 14 days` windows alongside the available history range. Metrics flush
-  and retention run in the background off the HTTP request path, and SQLite
-  connections enable `busy_timeout=2000` with error propagation in
-  `Session_store`.
+  blocking handlers stall accept or keep-alive I/O; TLS connections execute on
+  worker pool domains so handshake and record crypto scale across workers.
+  `Well.every` continues to run on the main domain by default (opt in to worker
+  pool execution with `~in_pool:true`). `Well.max_concurrent_requests`
+  (`well.max_concurrent_requests`) defaults to `0` (disabled, matching previous
+  behavior) and is strictly opt-in; when enabled, active CPU slots are bound to
+  the request fiber, release automatically across Eio suspension, timers, and
+  I/O (or explicitly via `Well.yielding`), and exclude `Well.stream` writes.
+  Request admission is bounded incrementally as body chunks are read by
+  `Well.max_body_memory` (default `256 MiB`, with additive headroom for
+  `<= 16 KiB` requests so single requests up to the full limit still succeed)
+  and `Well.max_pending_requests` (default `1024`), returning `503 Service
+  Unavailable` with `Retry-After: 1` and `Connection: close` when exhausted.
+- **14-day CAP metrics retention with hourly rollup and resilient `well.sqlite` contention handling.**
+  `Well.Metrics` retains minute-level aggregates for ~25 hours and atomically
+  rolls older complete hours into `WITHOUT ROWID` hourly tables up to
+  `well.metrics.retention_days` (default `14`, configurable via
+  `Well.Metrics.set_retention_days`). CAP `/_cap/metrics` reads are strictly
+  read-only and add symmetric 168-hour `Last 7 days`, `Previous 7 days`, and
+  `Last 14 days` windows alongside the available history range. A single
+  background flusher handles periodic flush/retention off the HTTP request path
+  and stops cleanly before `Well.Db.close_well_db ()`. Connections to
+  `well.sqlite` use a short `busy_timeout=75` with bounded cooperative retries
+  (leaving application pools untouched), and transient `Session_store`
+  contention returns `503 Service Unavailable` with `Retry-After: 1`.
 
 - **Capability libraries.** `well.core` stays the full framework for the
   composition root. Narrow libraries re-export one capability each so a

@@ -67,7 +67,8 @@ let gather ~window ~class_ =
       Well.Metrics.flow_summary_range ~from_minute ~to_minute
     else []
   in
-  ( http
+  ( (from_minute, to_minute)
+  , http
   , flow
   , Well.Metrics.service_summary_range ~from_minute ~to_minute
   , Well.Metrics.active_mutes () )
@@ -95,7 +96,7 @@ let mute_form req ~window ~class_ ~service ~rpc =
     (hidden "service" service ^ hidden "rpc" rpc)
     permanent
 
-let view req ~window ~class_ http flow services mutes =
+let view req ~window ~class_ ~range:(from_minute, to_minute) http flow services mutes =
   let window_tabs =
     tabs window windows (fun cls id label ->
         link ~class_:cls (page_url ~window:id ~class_) label)
@@ -228,7 +229,6 @@ let view req ~window ~class_ http flow services mutes =
       in
       blocks ^ extra_table
   in
-  let from_minute, to_minute = window_range window in
   let history_note =
     let retention = Well.Metrics.retention_days () in
     let available =

@@ -425,8 +425,12 @@ let () =
                       ignore
                         (Sqlite3.exec ext_db
                            "INSERT OR REPLACE INTO _well_sessions (session_id, key, value, updated_at) VALUES ('ext3', 'k', '3', 0.0)");
+                      let t_read0 = Unix.gettimeofday () in
                       let during_lock = Well.Metrics.http_summary ~minutes:60 in
+                      let bounds_during_lock = Well.Metrics.history_bounds () in
+                      let dt_read = Unix.gettimeofday () -. t_read0 in
                       ignore (Sqlite3.exec ext_db "ROLLBACK");
+                      expect (dt_read < 0.2 && bounds_during_lock <> None) |> to_be_true;
                       expect
                         (match find_http "GET" "/wal-read" during_lock with
                          | Some r -> r.count >= 1
@@ -468,6 +472,22 @@ let () =
               let d14_from, d14_to = Well.Metrics.window_bounds ~now_minute "14d" in
               expect (pw_to + 1) |> to_equal_int w_from;
               expect (w_from mod 60) |> to_equal_int 0;
+              expect (w_to - w_from + 1) |> to_equal_int (168 * 60);
+              expect (pw_to - pw_from + 1) |> to_equal_int (168 * 60);
+              expect (d14_to - d14_from + 1) |> to_equal_int (336 * 60);
+              let sub_hour_rows =
+                Well.Metrics.http_summary_range
+                  ~from_minute:((split_hour * 60) + 10)
+                  ~to_minute:((split_hour * 60) + 20)
+              in
+              expect (List.length sub_hour_rows) |> to_equal_int 0;
+              let exact_hour_rows =
+                Well.Metrics.http_summary_range
+                  ~from_minute:(split_hour * 60)
+                  ~to_minute:((split_hour * 60) + 59)
+              in
+              expect (Option.get (find_http "GET" "/edge" exact_hour_rows)).count
+              |> to_equal_int 55;
               let prev_rows = Well.Metrics.http_summary_range ~from_minute:pw_from ~to_minute:pw_to in
               let week_rows = Well.Metrics.http_summary_range ~from_minute:w_from ~to_minute:w_to in
               let both_rows = Well.Metrics.http_summary_range ~from_minute:d14_from ~to_minute:d14_to in

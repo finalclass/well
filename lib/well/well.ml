@@ -1801,7 +1801,9 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
     in
     let dispatcher = make_request_dispatcher ~pool in
     _start_every ~sw ~run_every:dispatcher.run_background;
-    Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background;
+    let stop_metrics_flusher =
+      Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background
+    in
     (try Unix.mkdir "data" 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     Service.start_socket ~sw ~net "data/well.sock";
     start_cleanup_fiber ~sw;
@@ -1927,6 +1929,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
      | Drain.Timed_out in_flight ->
          Log.log ~level:"warn" "drain timed out after %.1fs with %d in flight"
            !Drain.timeout in_flight);
+    stop_metrics_flusher ();
     (try Metrics.flush_now () with _ -> ());
     Db.close_well_db ();
     Log.log "stopped.";
@@ -1966,7 +1969,9 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   in
   let dispatcher = make_request_dispatcher ~pool in
   _start_every ~sw ~run_every:dispatcher.run_background;
-  Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background;
+  let _stop_metrics_flusher =
+    Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background
+  in
   let listening_p, listening_r = Eio.Promise.create () in
   Eio.Fiber.fork ~sw (fun () ->
     Eio.Domain_manager.run (Env.domain_mgr ()) (fun () ->
