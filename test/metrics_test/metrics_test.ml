@@ -140,7 +140,165 @@ let () =
               let ok_row = find_service "ok_op" rows in
               let err_row = find_service "err_op" rows in
               expect (match ok_row with Some r -> r.ok | None -> 0) |> to_equal_int 1;
-              expect (match err_row with Some r -> r.err | None -> 0) |> to_equal_int 1)));
+              expect (match err_row with Some r -> r.err | None -> 0) |> to_equal_int 1));
+
+      describe "retention and hourly rollup" (fun () ->
+          let count_rows table =
+            Well.Db.with_well_db (fun db ->
+                let stmt = Sqlite3.prepare db ("SELECT COUNT(*) FROM " ^ table) in
+                Fun.protect
+                  ~finally:(fun () -> ignore (Sqlite3.finalize stmt))
+                  (fun () ->
+                    match Sqlite3.step stmt with
+                    | Sqlite3.Rc.ROW -> (
+                        match Sqlite3.column stmt 0 with
+                        | Sqlite3.Data.INT n -> Int64.to_int n
+                        | _ -> 0)
+                    | _ -> 0))
+          in
+          let exec_sql sql =
+            Well.Db.with_well_db (fun db ->
+                match Sqlite3.exec db sql with
+                | Sqlite3.Rc.OK -> ()
+                | rc -> failwith (Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db))
+          in
+          let insert_http_min ~minute ~route ~count ~sum_us ~c2xx ~c4xx ~c5xx ~b_idx =
+            let buckets =
+              String.concat ", "
+                (List.init 12 (fun i -> if i = b_idx then string_of_int count else "0"))
+            in
+            exec_sql
+              (Printf.sprintf
+                 "INSERT INTO well_http_minute (minute, class, meth, route, count, sum_us, c2xx, c4xx, c5xx, cother, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11) VALUES (%d, 'app', 'GET', '%s', %d, %d, %d, %d, %d, 0, %s)"
+                 minute route count sum_us c2xx c4xx c5xx buckets)
+          in
+          let insert_flow_min ~minute ~from_route ~to_route ~count =
+            exec_sql
+              (Printf.sprintf
+                 "INSERT INTO well_http_flow_minute (minute, from_route, to_route, count) VALUES (%d, '%s', '%s', %d)"
+                 minute from_route to_route count)
+          in
+          let insert_service_min ~minute ~service ~rpc ~count ~sum_us ~ok ~err ~b_idx =
+            let buckets =
+              String.concat ", "
+                (List.init 12 (fun i -> if i = b_idx then string_of_int count else "0"))
+            in
+            exec_sql
+              (Printf.sprintf
+                 "INSERT INTO well_service_minute (minute, service, rpc, count, sum_us, ok, err, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11) VALUES (%d, '%s', '%s', %d, %d, %d, %d, %s)"
+                 minute service rpc count sum_us ok err buckets)
+          in
+
+          it "defaults to 14 days and rejects non-positive retention" (fun () ->
+              expect (Well.Metrics.retention_days ()) |> to_equal_int 14;
+              let raised =
+                try
+                  Well.Metrics.set_retention_days 0;
+                  false
+                with Invalid_argument _ -> true
+              in
+              expect raised |> to_be_true;
+              expect (Well.Metrics.retention_days ()) |> to_equal_int 14);
+
+          it "rolls up older minutes to hourly tables and prunes past 14 days" (fun () ->
+              Well.Metrics._reset ();
+              Fun.protect
+                ~finally:(fun () -> Well.Metrics.set_retention_days 14)
+                (fun () ->
+                  let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
+                  let recent_min = now_minute - 30 in
+                  let day3_hour = ((now_minute - (3 * 1440)) / 60) in
+                  let day3_min_a = (day3_hour * 60) + 5 in
+                  let day3_min_b = (day3_hour * 60) + 45 in
+                  let day10_hour = ((now_minute - (10 * 1440)) / 60) in
+                  let day10_min = (day10_hour * 60) + 12 in
+                  let day16_hour = ((now_minute - (16 * 1440)) / 60) in
+                  let day16_min = (day16_hour * 60) + 10 in
+                  insert_http_min ~minute:recent_min ~route:"/r" ~count:2 ~sum_us:2000 ~c2xx:2 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+                  insert_http_min ~minute:day3_min_a ~route:"/r" ~count:3 ~sum_us:15000 ~c2xx:2 ~c4xx:1 ~c5xx:0 ~b_idx:2;
+                  insert_http_min ~minute:day3_min_b ~route:"/r" ~count:5 ~sum_us:50000 ~c2xx:4 ~c4xx:0 ~c5xx:1 ~b_idx:3;
+                  insert_http_min ~minute:day10_min ~route:"/r" ~count:7 ~sum_us:70000 ~c2xx:7 ~c4xx:0 ~c5xx:0 ~b_idx:4;
+                  insert_http_min ~minute:day16_min ~route:"/r" ~count:99 ~sum_us:99000 ~c2xx:99 ~c4xx:0 ~c5xx:0 ~b_idx:0;
+                  insert_flow_min ~minute:recent_min ~from_route:"(entry)" ~to_route:"GET /r" ~count:2;
+                  insert_flow_min ~minute:day3_min_a ~from_route:"(entry)" ~to_route:"GET /r" ~count:3;
+                  insert_flow_min ~minute:day10_min ~from_route:"(entry)" ~to_route:"GET /r" ~count:7;
+                  insert_flow_min ~minute:day16_min ~from_route:"(entry)" ~to_route:"GET /r" ~count:50;
+                  insert_service_min ~minute:recent_min ~service:"Svc" ~rpc:"op" ~count:2 ~sum_us:2000 ~ok:2 ~err:0 ~b_idx:1;
+                  insert_service_min ~minute:day3_min_a ~service:"Svc" ~rpc:"op" ~count:4 ~sum_us:20000 ~ok:3 ~err:1 ~b_idx:2;
+                  insert_service_min ~minute:day10_min ~service:"Svc" ~rpc:"op" ~count:6 ~sum_us:60000 ~ok:6 ~err:0 ~b_idx:3;
+                  insert_service_min ~minute:day16_min ~service:"Svc" ~rpc:"op" ~count:88 ~sum_us:88000 ~ok:88 ~err:0 ~b_idx:0;
+                  Well.Metrics.retain_at ~now_minute;
+                  Well.Metrics.retain_at ~now_minute;
+                  expect (count_rows "well_http_minute") |> to_equal_int 1;
+                  expect (count_rows "well_http_hour") |> to_equal_int 2;
+                  expect (count_rows "well_http_flow_minute") |> to_equal_int 1;
+                  expect (count_rows "well_http_flow_hour") |> to_equal_int 2;
+                  expect (count_rows "well_service_minute") |> to_equal_int 1;
+                  expect (count_rows "well_service_hour") |> to_equal_int 2;
+                  let this_week =
+                    Well.Metrics.http_summary_range
+                      ~from_minute:(now_minute - 10_080 + 1)
+                      ~to_minute:now_minute
+                  in
+                  let prev_week =
+                    Well.Metrics.http_summary_range
+                      ~from_minute:(now_minute - 20_160 + 1)
+                      ~to_minute:(now_minute - 10_080)
+                  in
+                  let two_weeks =
+                    Well.Metrics.http_summary_range
+                      ~from_minute:(now_minute - 20_160 + 1)
+                      ~to_minute:now_minute
+                  in
+                  let r_this = Option.get (find_http "GET" "/r" this_week) in
+                  let r_prev = Option.get (find_http "GET" "/r" prev_week) in
+                  let r_both = Option.get (find_http "GET" "/r" two_weeks) in
+                  expect r_this.count |> to_equal_int 10;
+                  expect r_this.c2xx |> to_equal_int 8;
+                  expect r_this.c4xx |> to_equal_int 1;
+                  expect r_this.c5xx |> to_equal_int 1;
+                  expect r_prev.count |> to_equal_int 7;
+                  expect r_both.count |> to_equal_int (r_this.count + r_prev.count);
+                  let svc_both =
+                    Option.get
+                      (find_service "op"
+                         (Well.Metrics.service_summary_range
+                            ~from_minute:(now_minute - 20_160 + 1)
+                            ~to_minute:now_minute))
+                  in
+                  expect svc_both.count |> to_equal_int 12;
+                  expect svc_both.ok |> to_equal_int 11;
+                  expect svc_both.err |> to_equal_int 1;
+                  let flow_both =
+                    Well.Metrics.flow_summary_range
+                      ~from_minute:(now_minute - 20_160 + 1)
+                      ~to_minute:now_minute
+                  in
+                  expect (List.hd flow_both).count |> to_equal_int 12));
+
+          it "honors custom retention_days and migrates DBs without hourly tables" (fun () ->
+              Well.Metrics._reset ();
+              Fun.protect
+                ~finally:(fun () -> Well.Metrics.set_retention_days 14)
+                (fun () ->
+                  exec_sql "DROP TABLE well_http_hour";
+                  exec_sql "DROP TABLE well_http_flow_hour";
+                  exec_sql "DROP TABLE well_service_hour";
+                  let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
+                  let day2_min = ((now_minute - (2 * 1440)) / 60 * 60) + 10 in
+                  let day5_min = ((now_minute - (5 * 1440)) / 60 * 60) + 10 in
+                  insert_http_min ~minute:day2_min ~route:"/mig" ~count:4 ~sum_us:4000 ~c2xx:4 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+                  insert_http_min ~minute:day5_min ~route:"/mig" ~count:9 ~sum_us:9000 ~c2xx:9 ~c4xx:0 ~c5xx:0 ~b_idx:1;
+                  Well.Metrics.set_retention_days 3;
+                  Well.Metrics.retain_at ~now_minute;
+                  let rows = Well.Metrics.http_summary ~minutes:(14 * 1440) in
+                  let mig = Option.get (find_http "GET" "/mig" rows) in
+                  expect mig.count |> to_equal_int 4;
+                  Well.Metrics.set_retention_days 1;
+                  Well.Metrics.retain_at ~now_minute;
+                  expect (count_rows "well_http_hour") |> to_equal_int 0;
+                  expect (List.length (Well.Metrics.http_summary ~minutes:(14 * 1440)))
+                  |> to_equal_int 0))));
 
   let result = run ~source_file:__FILE__ () in
   if result.failed > 0 then exit 1;

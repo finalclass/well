@@ -1,14 +1,27 @@
 open Cap_helpers
 
-let windows = [("hour", "Last hour"); ("day", "Last day")]
+let windows =
+  [ ("hour", "Last hour")
+  ; ("day", "Last day")
+  ; ("week", "Last 7 days")
+  ; ("prev_week", "Previous 7 days")
+  ; ("14d", "Last 14 days") ]
 let classes = [("app", "Application"); ("static", "Static"); ("cap", "CAP")]
 
-let minutes_of = function
-  | "day" -> 1440
-  | _ -> 60
+let window_range window =
+  let now_minute = Well.Metrics.minute_of (Unix.gettimeofday ()) in
+  match window with
+  | "day" -> (now_minute - 1440 + 1, now_minute)
+  | "week" -> (now_minute - 10_080 + 1, now_minute)
+  | "prev_week" -> (now_minute - 20_160 + 1, now_minute - 10_080)
+  | "14d" -> (now_minute - 20_160 + 1, now_minute)
+  | _ -> (now_minute - 60 + 1, now_minute)
 
 let normalize_window = function
   | "day" -> "day"
+  | "week" -> "week"
+  | "prev_week" -> "prev_week"
+  | "14d" -> "14d"
   | _ -> "hour"
 
 let normalize_class = function
@@ -46,13 +59,20 @@ let known_target service rpc =
     (Well.Service.entries ())
 
 let gather ~window ~class_ =
-  let minutes = minutes_of window in
+  let from_minute, to_minute = window_range window in
   let http =
     List.filter (fun (row : Well.Metrics.http_row) -> row.class_ = class_)
-      (Well.Metrics.http_summary ~minutes)
+      (Well.Metrics.http_summary_range ~from_minute ~to_minute)
   in
-  let flow = if class_ = "app" then Well.Metrics.flow_summary ~minutes else [] in
-  (http, flow, Well.Metrics.service_summary ~minutes, Well.Metrics.active_mutes ())
+  let flow =
+    if class_ = "app" then
+      Well.Metrics.flow_summary_range ~from_minute ~to_minute
+    else []
+  in
+  ( http
+  , flow
+  , Well.Metrics.service_summary_range ~from_minute ~to_minute
+  , Well.Metrics.active_mutes () )
 
 let mute_form req ~window ~class_ ~service ~rpc =
   let permanent =

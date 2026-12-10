@@ -113,6 +113,14 @@ let add_agg dst src =
 
 let minute_of now = int_of_float (now /. 60.)
 
+let default_retention_days = 14
+let minute_retention_minutes = 1500
+let _retention_days =
+  ref
+    (max 1
+       (Config.get_int ~default:default_retention_days
+          "well.metrics.retention_days"))
+
 let mu = Mutex.create ()
 let http_mem : (int * string * string * string, agg) Hashtbl.t = Hashtbl.create 64
 let flow_mem : (int * string * string, agg) Hashtbl.t = Hashtbl.create 32
@@ -120,7 +128,18 @@ let service_mem : (int * string * string, agg) Hashtbl.t = Hashtbl.create 64
 let mutes : (string * string, float) Hashtbl.t = Hashtbl.create 8
 let mutes_loaded = ref false
 let last_flush = ref 0.
+let last_retain_minute = ref (-1)
 let flushing = ref false
+
+let retention_days () = !_retention_days
+
+let set_retention_days days =
+  if days < 1 then
+    invalid_arg "Well.Metrics.set_retention_days: must be at least 1";
+  Mutex.lock mu;
+  _retention_days := days;
+  last_retain_minute := -1;
+  Mutex.unlock mu
 
 let exec db sql =
   match Sqlite3.exec db sql with
@@ -128,6 +147,16 @@ let exec db sql =
   | rc ->
       failwith
         ("metrics: " ^ Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db)
+
+let with_transaction db f =
+  exec db "BEGIN IMMEDIATE";
+  try
+    let res = f () in
+    exec db "COMMIT";
+    res
+  with exn ->
+    (try exec db "ROLLBACK" with _ -> ());
+    raise exn
 
 let bucket_ddl =
   String.concat ", "
@@ -183,7 +212,46 @@ let ensure db =
   exec db
     {|CREATE TABLE IF NOT EXISTS well_metric_service_off (
         service TEXT PRIMARY KEY
-      )|}
+      )|};
+  exec db
+    (Printf.sprintf
+       {|CREATE TABLE IF NOT EXISTS well_http_hour (
+           hour INTEGER NOT NULL,
+           class TEXT NOT NULL,
+           meth TEXT NOT NULL,
+           route TEXT NOT NULL,
+           count INTEGER NOT NULL,
+           sum_us INTEGER NOT NULL,
+           c2xx INTEGER NOT NULL,
+           c4xx INTEGER NOT NULL,
+           c5xx INTEGER NOT NULL,
+           cother INTEGER NOT NULL,
+           %s,
+           PRIMARY KEY (hour, class, meth, route)
+         ) WITHOUT ROWID|}
+       bucket_ddl);
+  exec db
+    {|CREATE TABLE IF NOT EXISTS well_http_flow_hour (
+        hour INTEGER NOT NULL,
+        from_route TEXT NOT NULL,
+        to_route TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (hour, from_route, to_route)
+      ) WITHOUT ROWID|};
+  exec db
+    (Printf.sprintf
+       {|CREATE TABLE IF NOT EXISTS well_service_hour (
+           hour INTEGER NOT NULL,
+           service TEXT NOT NULL,
+           rpc TEXT NOT NULL,
+           count INTEGER NOT NULL,
+           sum_us INTEGER NOT NULL,
+           ok INTEGER NOT NULL,
+           err INTEGER NOT NULL,
+           %s,
+           PRIMARY KEY (hour, service, rpc)
+         ) WITHOUT ROWID|}
+       bucket_ddl)
 
 let bind_int stmt i n =
   ignore (Sqlite3.bind stmt i (Sqlite3.Data.INT (Int64.of_int n)))
@@ -233,6 +301,11 @@ let insert_buckets_sql prefix =
 
 let http_cols, http_marks, http_adds = insert_buckets_sql "well_http_minute"
 let service_cols, service_marks, service_adds = insert_buckets_sql "well_service_minute"
+let http_hour_cols, _, http_hour_adds = insert_buckets_sql "well_http_hour"
+let service_hour_cols, _, service_hour_adds = insert_buckets_sql "well_service_hour"
+let bucket_sums =
+  String.concat ", "
+    (List.init bucket_count (fun i -> Printf.sprintf "SUM(b%d)" i))
 
 let write_http db minute class_ meth route agg =
   let sql =
@@ -303,16 +376,90 @@ let write_service db minute service rpc agg =
       Array.iteri (fun i n -> bind_int stmt (8 + i) n) agg.buckets;
       run stmt)
 
+let retention_bounds ~retention_days now_minute =
+  let retention_minutes = retention_days * 1440 in
+  let min_keep_minute = now_minute - retention_minutes in
+  let min_keep_hour = min_keep_minute / 60 in
+  let minute_window = min minute_retention_minutes retention_minutes in
+  let rollup_before_hour = (now_minute - minute_window) / 60 in
+  let rollup_before_minute = rollup_before_hour * 60 in
+  let rollup_from_minute = min_keep_hour * 60 in
+  let minute_delete_before = max rollup_before_minute min_keep_minute in
+  (rollup_from_minute, rollup_before_minute, minute_delete_before, min_keep_hour)
+
+let rollup_http_sql =
+  Printf.sprintf
+    {|INSERT INTO well_http_hour
+        (hour, class, meth, route, count, sum_us, c2xx, c4xx, c5xx, cother, %s)
+      SELECT minute / 60, class, meth, route, SUM(count), SUM(sum_us),
+             SUM(c2xx), SUM(c4xx), SUM(c5xx), SUM(cother), %s
+      FROM well_http_minute
+      WHERE minute >= ? AND minute < ?
+      GROUP BY minute / 60, class, meth, route
+      ON CONFLICT (hour, class, meth, route) DO UPDATE SET
+        count = well_http_hour.count + excluded.count,
+        sum_us = well_http_hour.sum_us + excluded.sum_us,
+        c2xx = well_http_hour.c2xx + excluded.c2xx,
+        c4xx = well_http_hour.c4xx + excluded.c4xx,
+        c5xx = well_http_hour.c5xx + excluded.c5xx,
+        cother = well_http_hour.cother + excluded.cother,
+        %s|}
+    http_hour_cols bucket_sums http_hour_adds
+
+let rollup_flow_sql =
+  {|INSERT INTO well_http_flow_hour (hour, from_route, to_route, count)
+    SELECT minute / 60, from_route, to_route, SUM(count)
+    FROM well_http_flow_minute
+    WHERE minute >= ? AND minute < ?
+    GROUP BY minute / 60, from_route, to_route
+    ON CONFLICT (hour, from_route, to_route) DO UPDATE SET
+      count = well_http_flow_hour.count + excluded.count|}
+
+let rollup_service_sql =
+  Printf.sprintf
+    {|INSERT INTO well_service_hour
+        (hour, service, rpc, count, sum_us, ok, err, %s)
+      SELECT minute / 60, service, rpc, SUM(count), SUM(sum_us),
+             SUM(ok), SUM(err), %s
+      FROM well_service_minute
+      WHERE minute >= ? AND minute < ?
+      GROUP BY minute / 60, service, rpc
+      ON CONFLICT (hour, service, rpc) DO UPDATE SET
+        count = well_service_hour.count + excluded.count,
+        sum_us = well_service_hour.sum_us + excluded.sum_us,
+        ok = well_service_hour.ok + excluded.ok,
+        err = well_service_hour.err + excluded.err,
+        %s|}
+    service_hour_cols bucket_sums service_hour_adds
+
 let retain db now_minute =
-  let cutoff = now_minute - 1500 in
+  let rollup_from_minute, rollup_before_minute, minute_delete_before, min_keep_hour =
+    retention_bounds ~retention_days:!_retention_days now_minute
+  in
+  if rollup_from_minute < rollup_before_minute then
+    List.iter
+      (fun sql ->
+        with_stmt db sql (fun stmt ->
+            bind_int stmt 1 rollup_from_minute;
+            bind_int stmt 2 rollup_before_minute;
+            run stmt))
+      [ rollup_http_sql; rollup_flow_sql; rollup_service_sql ];
   List.iter
     (fun sql ->
       with_stmt db sql (fun stmt ->
-          bind_int stmt 1 cutoff;
+          bind_int stmt 1 minute_delete_before;
           run stmt))
     [ "DELETE FROM well_http_minute WHERE minute < ?"
     ; "DELETE FROM well_http_flow_minute WHERE minute < ?"
-    ; "DELETE FROM well_service_minute WHERE minute < ?" ]
+    ; "DELETE FROM well_service_minute WHERE minute < ?" ];
+  List.iter
+    (fun sql ->
+      with_stmt db sql (fun stmt ->
+          bind_int stmt 1 min_keep_hour;
+          run stmt))
+    [ "DELETE FROM well_http_hour WHERE hour < ?"
+    ; "DELETE FROM well_http_flow_hour WHERE hour < ?"
+    ; "DELETE FROM well_service_hour WHERE hour < ?" ]
 
 let merge_back http flow service =
   Mutex.lock mu;
@@ -372,24 +519,46 @@ let flush_now () =
   if pending = 0 then ()
   else
     try
+      let now_minute = minute_of (Unix.gettimeofday ()) in
+      let should_retain =
+        Mutex.lock mu;
+        let due = !last_retain_minute <> now_minute in
+        Mutex.unlock mu;
+        due
+      in
       Db.with_well_db (fun db ->
           ensure db;
-          Hashtbl.iter
-            (fun (minute, class_, meth, route) agg ->
-              write_http db minute class_ meth route agg)
-            http;
-          Hashtbl.iter
-            (fun (minute, from_route, to_route) agg ->
-              write_flow db minute from_route to_route agg.count)
-            flow;
-          Hashtbl.iter
-            (fun (minute, service_name, rpc) agg ->
-              write_service db minute service_name rpc agg)
-            service;
-          retain db (minute_of (Unix.gettimeofday ())))
+          with_transaction db (fun () ->
+              Hashtbl.iter
+                (fun (minute, class_, meth, route) agg ->
+                  write_http db minute class_ meth route agg)
+                http;
+              Hashtbl.iter
+                (fun (minute, from_route, to_route) agg ->
+                  write_flow db minute from_route to_route agg.count)
+                flow;
+              Hashtbl.iter
+                (fun (minute, service_name, rpc) agg ->
+                  write_service db minute service_name rpc agg)
+                service;
+              if should_retain then retain db now_minute));
+      if should_retain then begin
+        Mutex.lock mu;
+        last_retain_minute := now_minute;
+        Mutex.unlock mu
+      end
     with exn ->
       merge_back http flow service;
       raise exn
+
+let retain_at ~now_minute =
+  flush_now ();
+  Db.with_well_db (fun db ->
+      ensure db;
+      with_transaction db (fun () -> retain db now_minute));
+  Mutex.lock mu;
+  last_retain_minute := now_minute;
+  Mutex.unlock mu
 
 let maybe_flush () =
   let now = Unix.gettimeofday () in
@@ -609,133 +778,186 @@ let row_times count sum_us buckets =
   let p95 = percentile_us ~p:0.95 buckets count in
   (mean, p95)
 
-let http_summary ~minutes =
+let hour_range ~from_minute ~to_minute =
+  let start_h = from_minute / 60 in
+  let end_h = to_minute / 60 in
+  if start_h = end_h then (start_h, end_h)
+  else
+    let from_hour =
+      if from_minute >= 0 && from_minute mod 60 <> 0 then start_h + 1
+      else start_h
+    in
+    (from_hour, end_h)
+
+let http_summary_range ~from_minute ~to_minute =
   flush_now ();
-  let from_minute = minute_of (Unix.gettimeofday ()) - minutes + 1 in
-  Db.with_well_db (fun db ->
-      ensure db;
-      let sums =
-        String.concat ", "
-          (List.init bucket_count (fun i -> Printf.sprintf "SUM(b%d)" i))
-      in
-      let sql =
-        Printf.sprintf
-          {|SELECT class, meth, route, SUM(count), SUM(sum_us),
-                   SUM(c2xx), SUM(c4xx), SUM(c5xx), SUM(cother), %s
-            FROM well_http_minute
-            WHERE minute >= ?
-            GROUP BY class, meth, route|}
-          sums
-      in
-      let acc : http_row list ref = ref [] in
-      with_stmt db sql (fun stmt ->
-          bind_int stmt 1 from_minute;
-          let rec loop () =
-            match Sqlite3.step stmt with
-            | Sqlite3.Rc.ROW ->
-                let count = column_int stmt 3 in
-                let buckets = read_buckets stmt 9 in
-                let mean, p95 = row_times count (column_int stmt 4) buckets in
-                acc :=
-                  { class_ = column_text stmt 0
-                  ; meth = column_text stmt 1
-                  ; route = column_text stmt 2
-                  ; count
-                  ; mean_us = mean
-                  ; p95_us = p95
-                  ; c2xx = column_int stmt 5
-                  ; c4xx = column_int stmt 6
-                  ; c5xx = column_int stmt 7
-                  ; cother = column_int stmt 8 }
-                  :: !acc;
-                loop ()
-            | _ -> ()
-          in
-          loop ());
-      List.sort
-        (fun (a : http_row) (b : http_row) ->
-          match compare b.count a.count with
-          | 0 -> compare (a.meth, a.route) (b.meth, b.route)
-          | n -> n)
-        !acc)
+  if from_minute > to_minute then []
+  else
+    let from_hour, to_hour = hour_range ~from_minute ~to_minute in
+    Db.with_well_db (fun db ->
+        ensure db;
+        let sql =
+          Printf.sprintf
+            {|SELECT class, meth, route, SUM(count), SUM(sum_us),
+                     SUM(c2xx), SUM(c4xx), SUM(c5xx), SUM(cother), %s
+              FROM (
+                SELECT class, meth, route, count, sum_us,
+                       c2xx, c4xx, c5xx, cother, %s
+                FROM well_http_minute
+                WHERE minute >= ? AND minute <= ?
+                UNION ALL
+                SELECT class, meth, route, count, sum_us,
+                       c2xx, c4xx, c5xx, cother, %s
+                FROM well_http_hour
+                WHERE hour >= ? AND hour <= ?
+              )
+              GROUP BY class, meth, route|}
+            bucket_sums http_cols http_hour_cols
+        in
+        let acc : http_row list ref = ref [] in
+        with_stmt db sql (fun stmt ->
+            bind_int stmt 1 from_minute;
+            bind_int stmt 2 to_minute;
+            bind_int stmt 3 from_hour;
+            bind_int stmt 4 to_hour;
+            let rec loop () =
+              match Sqlite3.step stmt with
+              | Sqlite3.Rc.ROW ->
+                  let count = column_int stmt 3 in
+                  let buckets = read_buckets stmt 9 in
+                  let mean, p95 = row_times count (column_int stmt 4) buckets in
+                  acc :=
+                    { class_ = column_text stmt 0
+                    ; meth = column_text stmt 1
+                    ; route = column_text stmt 2
+                    ; count
+                    ; mean_us = mean
+                    ; p95_us = p95
+                    ; c2xx = column_int stmt 5
+                    ; c4xx = column_int stmt 6
+                    ; c5xx = column_int stmt 7
+                    ; cother = column_int stmt 8 }
+                    :: !acc;
+                  loop ()
+              | _ -> ()
+            in
+            loop ());
+        List.sort
+          (fun (a : http_row) (b : http_row) ->
+            match compare b.count a.count with
+            | 0 -> compare (a.meth, a.route) (b.meth, b.route)
+            | n -> n)
+          !acc)
+
+let http_summary ~minutes =
+  let now_minute = minute_of (Unix.gettimeofday ()) in
+  http_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
+
+let flow_summary_range ~from_minute ~to_minute =
+  flush_now ();
+  if from_minute > to_minute then []
+  else
+    let from_hour, to_hour = hour_range ~from_minute ~to_minute in
+    Db.with_well_db (fun db ->
+        ensure db;
+        let acc : flow_row list ref = ref [] in
+        with_stmt db
+          {|SELECT from_route, to_route, SUM(count)
+            FROM (
+              SELECT from_route, to_route, count
+              FROM well_http_flow_minute
+              WHERE minute >= ? AND minute <= ?
+              UNION ALL
+              SELECT from_route, to_route, count
+              FROM well_http_flow_hour
+              WHERE hour >= ? AND hour <= ?
+            )
+            GROUP BY from_route, to_route|}
+          (fun stmt ->
+            bind_int stmt 1 from_minute;
+            bind_int stmt 2 to_minute;
+            bind_int stmt 3 from_hour;
+            bind_int stmt 4 to_hour;
+            let rec loop () =
+              match Sqlite3.step stmt with
+              | Sqlite3.Rc.ROW ->
+                  acc :=
+                    { from_route = column_text stmt 0
+                    ; to_route = column_text stmt 1
+                    ; count = column_int stmt 2 }
+                    :: !acc;
+                  loop ()
+              | _ -> ()
+            in
+            loop ());
+        List.sort
+          (fun (a : flow_row) (b : flow_row) ->
+            match compare b.count a.count with
+            | 0 -> compare (a.from_route, a.to_route) (b.from_route, b.to_route)
+            | n -> n)
+          !acc)
 
 let flow_summary ~minutes =
+  let now_minute = minute_of (Unix.gettimeofday ()) in
+  flow_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
+
+let service_summary_range ~from_minute ~to_minute =
   flush_now ();
-  let from_minute = minute_of (Unix.gettimeofday ()) - minutes + 1 in
-  Db.with_well_db (fun db ->
-      ensure db;
-      let acc : flow_row list ref = ref [] in
-      with_stmt db
-        {|SELECT from_route, to_route, SUM(count)
-          FROM well_http_flow_minute
-          WHERE minute >= ?
-          GROUP BY from_route, to_route|}
-        (fun stmt ->
-          bind_int stmt 1 from_minute;
-          let rec loop () =
-            match Sqlite3.step stmt with
-            | Sqlite3.Rc.ROW ->
-                acc :=
-                  { from_route = column_text stmt 0
-                  ; to_route = column_text stmt 1
-                  ; count = column_int stmt 2 }
-                  :: !acc;
-                loop ()
-            | _ -> ()
-          in
-          loop ());
-      List.sort
-        (fun (a : flow_row) (b : flow_row) ->
-          match compare b.count a.count with
-          | 0 -> compare (a.from_route, a.to_route) (b.from_route, b.to_route)
-          | n -> n)
-        !acc)
+  if from_minute > to_minute then []
+  else
+    let from_hour, to_hour = hour_range ~from_minute ~to_minute in
+    Db.with_well_db (fun db ->
+        ensure db;
+        let sql =
+          Printf.sprintf
+            {|SELECT service, rpc, SUM(count), SUM(sum_us), SUM(ok), SUM(err), %s
+              FROM (
+                SELECT service, rpc, count, sum_us, ok, err, %s
+                FROM well_service_minute
+                WHERE minute >= ? AND minute <= ?
+                UNION ALL
+                SELECT service, rpc, count, sum_us, ok, err, %s
+                FROM well_service_hour
+                WHERE hour >= ? AND hour <= ?
+              )
+              GROUP BY service, rpc|}
+            bucket_sums service_cols service_hour_cols
+        in
+        let acc : service_row list ref = ref [] in
+        with_stmt db sql (fun stmt ->
+            bind_int stmt 1 from_minute;
+            bind_int stmt 2 to_minute;
+            bind_int stmt 3 from_hour;
+            bind_int stmt 4 to_hour;
+            let rec loop () =
+              match Sqlite3.step stmt with
+              | Sqlite3.Rc.ROW ->
+                  let count = column_int stmt 2 in
+                  let buckets = read_buckets stmt 6 in
+                  let mean, p95 = row_times count (column_int stmt 3) buckets in
+                  acc :=
+                    { service = column_text stmt 0
+                    ; rpc = column_text stmt 1
+                    ; count
+                    ; mean_us = mean
+                    ; p95_us = p95
+                    ; ok = column_int stmt 4
+                    ; err = column_int stmt 5 }
+                    :: !acc;
+                  loop ()
+              | _ -> ()
+            in
+            loop ());
+        List.sort
+          (fun (a : service_row) (b : service_row) ->
+            match compare (a.service, a.rpc) (b.service, b.rpc) with
+            | 0 -> 0
+            | n -> n)
+          !acc)
 
 let service_summary ~minutes =
-  flush_now ();
-  let from_minute = minute_of (Unix.gettimeofday ()) - minutes + 1 in
-  Db.with_well_db (fun db ->
-      ensure db;
-      let sums =
-        String.concat ", "
-          (List.init bucket_count (fun i -> Printf.sprintf "SUM(b%d)" i))
-      in
-      let sql =
-        Printf.sprintf
-          {|SELECT service, rpc, SUM(count), SUM(sum_us), SUM(ok), SUM(err), %s
-            FROM well_service_minute
-            WHERE minute >= ?
-            GROUP BY service, rpc|}
-          sums
-      in
-      let acc : service_row list ref = ref [] in
-      with_stmt db sql (fun stmt ->
-          bind_int stmt 1 from_minute;
-          let rec loop () =
-            match Sqlite3.step stmt with
-            | Sqlite3.Rc.ROW ->
-                let count = column_int stmt 2 in
-                let buckets = read_buckets stmt 6 in
-                let mean, p95 = row_times count (column_int stmt 3) buckets in
-                acc :=
-                  { service = column_text stmt 0
-                  ; rpc = column_text stmt 1
-                  ; count
-                  ; mean_us = mean
-                  ; p95_us = p95
-                  ; ok = column_int stmt 4
-                  ; err = column_int stmt 5 }
-                  :: !acc;
-                loop ()
-            | _ -> ()
-          in
-          loop ());
-      List.sort
-        (fun (a : service_row) (b : service_row) ->
-          match compare (a.service, a.rpc) (b.service, b.rpc) with
-          | 0 -> 0
-          | n -> n)
-        !acc)
+  let now_minute = minute_of (Unix.gettimeofday ()) in
+  service_summary_range ~from_minute:(now_minute - minutes + 1) ~to_minute:now_minute
 
 let active_mutes () =
   load_mutes ();
@@ -816,6 +1038,7 @@ let _reset () =
   Hashtbl.clear mutes;
   mutes_loaded := false;
   last_flush := 0.;
+  last_retain_minute := -1;
   flushing := false;
   Mutex.unlock mu;
   forget_off ();
@@ -824,5 +1047,8 @@ let _reset () =
       exec db "DELETE FROM well_http_minute";
       exec db "DELETE FROM well_http_flow_minute";
       exec db "DELETE FROM well_service_minute";
+      exec db "DELETE FROM well_http_hour";
+      exec db "DELETE FROM well_http_flow_hour";
+      exec db "DELETE FROM well_service_hour";
       exec db "DELETE FROM well_metric_mute";
       exec db "DELETE FROM well_metric_service_off")
