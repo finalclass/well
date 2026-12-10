@@ -210,10 +210,17 @@ let cookie_session_middleware : middleware = fun next req ->
     | None -> (generate_session_id (), true)
   in
   let flash_entries =
-    Session_store.get_all_with_prefix ~session_id ~prefix:_flash_prefix
+    if new_session then []
+    else
+      try
+        let entries =
+          Session_store.get_all_with_prefix ~session_id ~prefix:_flash_prefix
+        in
+        if entries <> [] then
+          Session_store.delete_all_with_prefix ~session_id ~prefix:_flash_prefix;
+        entries
+      with Session_store.Store_busy _ -> []
   in
-  if flash_entries <> [] then
-    Session_store.delete_all_with_prefix ~session_id ~prefix:_flash_prefix;
   let req = Flash_ctx.set flash_entries { req with session_id } in
   let resp = next req in
   if new_session then
@@ -255,6 +262,7 @@ module Session = struct
   let get_all = Session_store.get_all
   let find_sessions = Session_store.find_sessions
   let delete_by_value = Session_store.delete_by_value
+  exception Store_busy = Session_store.Store_busy
 end
 
 (** Set session lifetime in seconds. Default is 86400.0 (24 hours). *)
@@ -1097,6 +1105,7 @@ let handle_connection_with ~dispatcher flow _addr =
             (try route.handler { req with params }
              with
              | Eio.Cancel.Cancelled _ as exn -> raise exn
+             | Session_store.Store_busy _ as exn -> raise exn
              | exn -> safe_500 exn "cap handler")
         | None ->
         let effective_meth =
@@ -1211,6 +1220,11 @@ let handle_connection_with ~dispatcher flow _addr =
                     try pipeline req
                     with
                     | Eio.Cancel.Cancelled _ as exn -> raise exn
+                    | Session_store.Store_busy msg ->
+                        Log.log ~level:"warn" "session store busy: %s" msg;
+                        `Text "Service Unavailable"
+                        |> status 503
+                        |> header "Retry-After" "1"
                     | exn -> safe_500 exn "handler")
                 in
                 Telemetry.incr_requests ();

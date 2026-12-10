@@ -282,51 +282,6 @@ let auto_migrate ?(database = default_database) db =
 
 (* ── Data directory ───────────────────────────────────────────────── *)
 
-(** Create a one-shot initializer guarded by an [Atomic.t] flag.
-    Returns a function [Sqlite3.db -> unit] that executes [f] only once. *)
-let once f =
-  let done_ = Atomic.make false in
-  let mutex = Mutex.create () in
-  fun db ->
-    if not (Atomic.get done_) then begin
-      Mutex.lock mutex;
-      Fun.protect
-        ~finally:(fun () -> Mutex.unlock mutex)
-        (fun () ->
-          if not (Atomic.get done_) then begin
-            f db;
-            Atomic.set done_ true
-          end)
-    end
-
-(** Reset a one-shot guard (for test teardown). Takes the guard function and
-    sets its internal flag to [false]. Not possible with [once] — use
-    {!once_resettable} instead if reset is needed. *)
-
-(** Like {!once} but also returns a reset function. *)
-let once_resettable f =
-  let done_ = Atomic.make false in
-  let mutex = Mutex.create () in
-  let run db =
-    if not (Atomic.get done_) then begin
-      Mutex.lock mutex;
-      Fun.protect
-        ~finally:(fun () -> Mutex.unlock mutex)
-        (fun () ->
-          if not (Atomic.get done_) then begin
-            f db;
-            Atomic.set done_ true
-          end)
-    end
-  in
-  let reset () =
-    Mutex.lock mutex;
-    Fun.protect
-      ~finally:(fun () -> Mutex.unlock mutex)
-      (fun () -> Atomic.set done_ false)
-  in
-  (run, reset)
-
 (** Directory for SQLite database files. Defaults to ["data"], overridable via config. *)
 let data_dir = ref (Config.get_string ~default:"data" "well.db.data_dir")
 
@@ -337,8 +292,7 @@ let memory_mode = ref false
 
 let _init_conn db =
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
-  ignore (Sqlite3.exec db "PRAGMA synchronous=NORMAL");
-  ignore (Sqlite3.exec db "PRAGMA busy_timeout=2000")
+  ignore (Sqlite3.exec db "PRAGMA synchronous=NORMAL")
 
 let _db_open ?(uri = false) filename =
   Sqlite3.db_open ~uri ~mutex:`FULL filename
@@ -446,6 +400,33 @@ let _with_reentrant_lock lock f =
           end)
         f
     end
+
+let once f =
+  let done_ = Atomic.make false in
+  let lock = _reentrant_mutex () in
+  fun db ->
+    if not (Atomic.get done_) then
+      _with_reentrant_lock lock (fun () ->
+        if not (Atomic.get done_) then begin
+          f db;
+          Atomic.set done_ true
+        end)
+
+let once_resettable f =
+  let done_ = Atomic.make false in
+  let lock = _reentrant_mutex () in
+  let run db =
+    if not (Atomic.get done_) then
+      _with_reentrant_lock lock (fun () ->
+        if not (Atomic.get done_) then begin
+          f db;
+          Atomic.set done_ true
+        end)
+  in
+  let reset () =
+    _with_reentrant_lock lock (fun () -> Atomic.set done_ false)
+  in
+  (run, reset)
 
 type pooled_conn = {
   db : Sqlite3.db;
@@ -627,7 +608,6 @@ let backup path =
 let with_test_db f =
   let db = _db_open ":memory:" in
   ignore (Sqlite3.exec db "PRAGMA journal_mode=WAL");
-  ignore (Sqlite3.exec db "PRAGMA busy_timeout=2000");
   migrate_tables db !registered_tables;
   Fun.protect
     ~finally:(fun () -> ignore (Sqlite3.db_close db))
@@ -658,11 +638,15 @@ let _well_cond = Condition.create ()
 let _well_active = ref 0
 let _well_closing = ref false
 
+let _init_well_conn db =
+  _init_conn db;
+  ignore (Sqlite3.exec db "PRAGMA busy_timeout=75")
+
 let _make_well_conns () =
   if !memory_mode then begin
     let uri = _memory_uri "well.sqlite" in
     let db = _db_open ~uri:true uri in
-    _init_conn db;
+    _init_well_conn db;
     [|{ db; mutex = _reentrant_mutex () }|]
   end else begin
     let dir = !data_dir in
@@ -671,7 +655,7 @@ let _make_well_conns () =
     let path = _db_path dir "well.sqlite" in
     Array.init _well_size (fun _ ->
       let db = _db_open path in
-      _init_conn db;
+      _init_well_conn db;
       { db; mutex = _reentrant_mutex () })
   end
 

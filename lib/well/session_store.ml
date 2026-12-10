@@ -1,16 +1,28 @@
-let max_busy_retries = 10
+exception Store_busy of string
 
-let busy_backoff attempt =
-  let delay = 0.005 *. float_of_int (attempt + 1) in
-  try Env.sleep delay with _ -> Unix.sleepf delay
+let busy_deadline_s = 0.5
+
+let busy_backoff ~deadline attempt =
+  let remaining = deadline -. Unix.gettimeofday () in
+  if remaining <= 0.0 then false
+  else begin
+    let delay = Float.min 0.05 (0.005 *. float_of_int (attempt + 1)) in
+    Env.try_sleep (Float.min delay remaining);
+    true
+  end
 
 let exec_ok db sql =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.exec db sql with
     | Sqlite3.Rc.OK -> ()
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
-        busy_backoff attempt;
-        loop (attempt + 1)
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else
+          raise
+            (Store_busy
+               ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "
+              ^ Sqlite3.errmsg db))
     | rc ->
         failwith
           ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "
@@ -23,13 +35,18 @@ let with_stmt db sql f =
   Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () -> f stmt)
 
 let step_done db stmt =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.step stmt with
     | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
         ignore (Sqlite3.reset stmt);
-        busy_backoff attempt;
-        loop (attempt + 1)
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else
+          raise
+            (Store_busy
+               ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "
+              ^ Sqlite3.errmsg db))
     | rc ->
         failwith
           ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "
@@ -38,13 +55,18 @@ let step_done db stmt =
   loop 0
 
 let step_row db stmt =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.step stmt with
     | Sqlite3.Rc.ROW -> true
     | Sqlite3.Rc.DONE -> false
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
-        busy_backoff attempt;
-        loop (attempt + 1)
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else
+          raise
+            (Store_busy
+               ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "
+              ^ Sqlite3.errmsg db))
     | rc ->
         failwith
           ("Well.Session_store: " ^ Sqlite3.Rc.to_string rc ^ ": "

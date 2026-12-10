@@ -142,19 +142,27 @@ let set_retention_days days =
   last_retain_minute := -1;
   Mutex.unlock mu
 
-let max_busy_retries = 10
+let busy_deadline_s = 0.5
 
-let busy_backoff attempt =
-  let delay = 0.005 *. float_of_int (attempt + 1) in
-  try Env.sleep delay with _ -> Unix.sleepf delay
+let busy_backoff ~deadline attempt =
+  let remaining = deadline -. Unix.gettimeofday () in
+  if remaining <= 0.0 then false
+  else begin
+    let delay = Float.min 0.05 (0.005 *. float_of_int (attempt + 1)) in
+    Env.try_sleep (Float.min delay remaining);
+    true
+  end
 
 let exec db sql =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.exec db sql with
     | Sqlite3.Rc.OK -> ()
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
-        busy_backoff attempt;
-        loop (attempt + 1)
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else
+          failwith
+            ("metrics: " ^ Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db)
     | rc ->
         failwith
           ("metrics: " ^ Sqlite3.Rc.to_string rc ^ ": " ^ Sqlite3.errmsg db)
@@ -275,25 +283,27 @@ let bind_text stmt i s =
 let finish stmt = ignore (Sqlite3.finalize stmt)
 
 let run stmt =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.step stmt with
     | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
         ignore (Sqlite3.reset stmt);
-        busy_backoff attempt;
-        loop (attempt + 1)
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else failwith ("metrics step: " ^ Sqlite3.Rc.to_string rc)
     | rc -> failwith ("metrics step: " ^ Sqlite3.Rc.to_string rc)
   in
   loop 0
 
 let step_row stmt =
+  let deadline = Unix.gettimeofday () +. busy_deadline_s in
   let rec loop attempt =
     match Sqlite3.step stmt with
     | Sqlite3.Rc.ROW -> true
     | Sqlite3.Rc.DONE -> false
-    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) when attempt < max_busy_retries ->
-        busy_backoff attempt;
-        loop (attempt + 1)
+    | (Sqlite3.Rc.BUSY | Sqlite3.Rc.LOCKED) as rc ->
+        if busy_backoff ~deadline attempt then loop (attempt + 1)
+        else failwith ("metrics read: " ^ Sqlite3.Rc.to_string rc)
     | rc -> failwith ("metrics read: " ^ Sqlite3.Rc.to_string rc)
   in
   loop 0

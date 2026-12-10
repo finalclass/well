@@ -32,7 +32,11 @@ let req_ctx (req : request) =
              ("meth", req.meth); ("path", req.path)] in
   let ctx = match current_request_id () with
     | Some rid -> ("rid", rid) :: ctx | None -> ctx in
-  let ctx = match Session_store.get ~session_id:req.session_id ~key:"user_id" with
+  let ctx =
+    match
+      try Session_store.get ~session_id:req.session_id ~key:"user_id"
+      with Session_store.Store_busy _ -> None
+    with
     | Some uid -> ("uid", uid) :: ctx | None -> ctx in
   ctx
 

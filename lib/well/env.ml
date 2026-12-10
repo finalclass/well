@@ -25,6 +25,13 @@ let domain_mgr () = Eio.Stdenv.domain_mgr (get ())
 (** Sleep for the given number of seconds (EIO-aware, does not block other fibers). *)
 let sleep seconds = Eio.Time.sleep (clock ()) seconds
 
+let try_sleep seconds =
+  match !_env with
+  | None -> Unix.sleepf seconds
+  | Some e ->
+      try Eio.Time.sleep (Eio.Stdenv.clock e) seconds
+      with Effect.Unhandled _ -> Unix.sleepf seconds
+
 (** Run [f] with a timeout in seconds. Raises on timeout. *)
 let with_timeout duration f =
   Eio.Time.with_timeout_exn (clock ()) duration f
