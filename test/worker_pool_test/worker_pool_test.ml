@@ -411,6 +411,120 @@ let test_sync_stream_producer_does_not_block_accept () =
       (await_until ~timeout:2.0 (fun () ->
         match !stream_resp with Some r -> r.status = 200 && r.body = "done" | None -> false)))
 
+let post_status ~net ~port ~path ~body =
+  let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+  Eio.Switch.run @@ fun sw ->
+  let flow = Eio.Net.connect ~sw net addr in
+  let headers =
+    Printf.sprintf
+      "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+      path (String.length body)
+  in
+  Eio.Flow.copy_string headers flow;
+  (try Eio.Flow.copy_string body flow with Eio.Io _ -> ());
+  let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
+  let st, _ = read_http_response reader in
+  st
+
+let test_body_memory_and_pending_budgets () =
+  let bad_body_mem =
+    try Well.max_body_memory 0; false with Invalid_argument _ -> true
+  in
+  let bad_pending =
+    try Well.max_pending_requests 0; false with Invalid_argument _ -> true
+  in
+  check "non-positive max_body_memory raises Invalid_argument" bad_body_mem;
+  check "non-positive max_pending_requests raises Invalid_argument" bad_pending;
+  let upload_entered = Atomic.make 0 in
+  let upload_promise = ref None in
+  let pending_entered = Atomic.make 0 in
+  let pending_promise = ref None in
+  Well.max_body_size (128 * 1024);
+  Well.max_body_memory (128 * 1024);
+  Well.max_pending_requests 1024;
+  Well.post "/budget/upload" (fun req ->
+    ignore (Atomic.fetch_and_add upload_entered 1);
+    (match !upload_promise with Some p -> Eio.Promise.await p | None -> ());
+    Well.text (string_of_int (String.length req.body)));
+  Well.get "/budget/hold" (fun _ ->
+    ignore (Atomic.fetch_and_add pending_entered 1);
+    (match !pending_promise with Some p -> Eio.Promise.await p | None -> ());
+    Well.text "held");
+  Fun.protect
+    ~finally:(fun () ->
+      Well.max_body_size (10 * 1024 * 1024);
+      Well.max_body_memory (256 * 1024 * 1024);
+      Well.max_pending_requests 1024)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let up_p, up_r = Eio.Promise.create () in
+        let pend_p, pend_r = Eio.Promise.create () in
+        upload_promise := Some up_p;
+        pending_promise := Some pend_p;
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        let net = Well.Env.net () in
+        let payload = String.make (64 * 1024) 'x' in
+        let too_large = String.make (129 * 1024) 'z' in
+        Eio.Switch.run @@ fun sw ->
+        let st413 = post_status ~net ~port ~path:"/budget/upload" ~body:too_large in
+        check "single oversized upload still returns 413"
+          (st413 = "HTTP/1.1 413 Payload Too Large");
+        let in_flight = Array.make 2 None in
+        for i = 0 to 1 do
+          Eio.Fiber.fork ~sw (fun () ->
+            in_flight.(i) <-
+              Some (Well.fetch ~method_:"POST" ~body:payload (url "/budget/upload")))
+        done;
+        check "two 64 KiB uploads fit in 128 KiB body memory budget"
+          (await_until ~timeout:2.0 (fun () -> Atomic.get upload_entered = 2));
+        let st503 = post_status ~net ~port ~path:"/budget/upload" ~body:payload in
+        check "third concurrent 64 KiB upload rejected with 503 before buffering"
+          (st503 = "HTTP/1.1 503 Service Unavailable");
+        let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+        let chunked_status =
+          Eio.Switch.run @@ fun csw ->
+          let flow = Eio.Net.connect ~sw:csw net addr in
+          let req =
+            "POST /budget/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n400\r\n"
+            ^ String.make 1024 'a' ^ "\r\n0\r\n\r\n"
+          in
+          (try Eio.Flow.copy_string req flow with Eio.Io _ -> ());
+          let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
+          let st, _ = read_http_response reader in
+          st
+        in
+        check "chunked upload over body budget rejected with 503"
+          (chunked_status = "HTTP/1.1 503 Service Unavailable");
+        Eio.Promise.resolve up_r ();
+        check "first two uploads completed with 200"
+          (await_until ~timeout:2.0 (fun () ->
+            Array.for_all
+              (function Some r -> r.Well.status = 200 && r.body = string_of_int (64 * 1024) | None -> false)
+              in_flight));
+        let after_release =
+          Well.fetch ~method_:"POST" ~body:payload (url "/budget/upload")
+        in
+        check "body memory budget released after upload handlers finish"
+          (after_release.status = 200);
+        Well.max_pending_requests 2;
+        let held = Array.make 2 None in
+        for i = 0 to 1 do
+          Eio.Fiber.fork ~sw (fun () ->
+            held.(i) <- Some (Well.fetch (url "/budget/hold")))
+        done;
+        check "two pending requests entered"
+          (await_until ~timeout:2.0 (fun () -> Atomic.get pending_entered = 2));
+        let over_pending = Well.fetch (url "/budget/hold") in
+        check "request beyond max_pending_requests returns 503"
+          (over_pending.status = 503);
+        Eio.Promise.resolve pend_r ();
+        check "held pending requests completed"
+          (await_until ~timeout:2.0 (fun () ->
+            Array.for_all (function Some r -> r.Well.status = 200 | None -> false) held));
+        let after_pending = Well.fetch (url "/budget/hold") in
+        check "pending budget released after completion"
+          (after_pending.status = 200)))
+
 let () =
   test_invalid_config ();
   test_fiber_isolated_request_id ();
@@ -418,5 +532,6 @@ let () =
   test_configurable_concurrency_limit ();
   test_timeout_keeps_slot_until_worker_finishes ();
   test_sync_stream_producer_does_not_block_accept ();
+  test_body_memory_and_pending_budgets ();
   Printf.printf "worker pool tests: %d passed, %d failed\n%!" !pass !fail;
   exit (if !fail > 0 then 1 else 0)

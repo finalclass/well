@@ -524,12 +524,14 @@ let () = Middleware._form_params_fn := form_params
 
 (* ── HTTP parsing & writing (delegated to Http_parse module) ──────── *)
 
+exception Body_budget_exceeded = Http_parse.Body_budget_exceeded
 exception Headers_too_large = Http_parse.Headers_too_large
 exception Invalid_header = Http_parse.Invalid_header
 
 let parse_request_line = Http_parse.parse_request_line
 let parse_headers = Http_parse.parse_headers
-let read_body reader headers = Http_parse.read_body ~max_body_size:!_max_body_size reader headers
+let read_body ?on_reserve reader headers =
+  Http_parse.read_body ~max_body_size:!_max_body_size ?on_reserve reader headers
 let write_response = Http_parse.write_response
 let write_stream_response = Http_parse.write_stream_response
 
@@ -587,6 +589,14 @@ let _max_connections_per_ip = ref 100
 let _max_requests_per_connection = ref 1_000
 let _max_concurrent_requests =
   ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
+let _max_body_memory =
+  ref
+    (max 1
+       (Config.get_int ~default:(256 * 1024 * 1024) "well.max_body_memory"))
+let _max_pending_requests =
+  ref (max 1 (Config.get_int ~default:1024 "well.max_pending_requests"))
+let _body_memory_used = Atomic.make 0
+let _pending_requests = Atomic.make 0
 
 let max_connections n =
   if n < 1 then invalid_arg "Well.max_connections: must be positive";
@@ -603,6 +613,28 @@ let max_requests_per_connection n =
 let max_concurrent_requests n =
   if n < 0 then invalid_arg "Well.max_concurrent_requests: must be non-negative";
   _max_concurrent_requests := n
+
+let max_body_memory n =
+  if n < 1 then invalid_arg "Well.max_body_memory: must be positive";
+  _max_body_memory := n
+
+let max_pending_requests n =
+  if n < 1 then invalid_arg "Well.max_pending_requests: must be positive";
+  _max_pending_requests := n
+
+let try_reserve_counter counter ~limit amount =
+  if amount <= 0 then true
+  else
+    let rec loop () =
+      let cur = Atomic.get counter in
+      if cur + amount > limit then false
+      else if Atomic.compare_and_set counter cur (cur + amount) then true
+      else loop ()
+    in
+    loop ()
+
+let release_counter counter amount =
+  if amount > 0 then ignore (Atomic.fetch_and_add counter (-amount))
 
 let _conn_count = Atomic.make 0
 let _ip_conn_store : (string, int) Hashtbl.t = Hashtbl.create 256
@@ -892,7 +924,28 @@ let handle_connection_with ~dispatcher flow _addr =
   in
   let handle_http_request ~flow_claimed meth path hdrs query_params =
       let t0 = Unix.gettimeofday () in
-      let body = read_body reader hdrs in
+      if not (try_reserve_counter _pending_requests ~limit:!_max_pending_requests 1) then
+        raise Body_budget_exceeded;
+      let body_reserved = ref 0 in
+      let released = Atomic.make false in
+      let release_admission () =
+        if Atomic.compare_and_set released false true then begin
+          let bytes = !body_reserved in
+          if bytes > 0 then release_counter _body_memory_used bytes;
+          release_counter _pending_requests 1
+        end
+      in
+      let ownership_transferred = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !ownership_transferred then release_admission ())
+        (fun () ->
+      let reserve_body n =
+        if not (try_reserve_counter _body_memory_used ~limit:!_max_body_memory n) then
+          raise Body_budget_exceeded;
+        body_reserved := !body_reserved + n
+      in
+      let body = read_body ~on_reserve:reserve_body reader hdrs in
       let is_cap_path =
         let p = path in
         String.length p >= 6 && String.sub p 0 6 = "/_cap/"
@@ -1038,7 +1091,8 @@ let handle_connection_with ~dispatcher flow _addr =
         `Close
       in
       let reply =
-        dispatcher.run_request (fun aborted ->
+        ownership_transferred := true;
+        dispatcher.run_request ~on_finish:release_admission (fun aborted ->
           let resp =
             Middleware.with_request_id req_id (fun () ->
               try pipeline req
@@ -1132,7 +1186,7 @@ let handle_connection_with ~dispatcher flow _addr =
             (try
                write_response ~keep_alive:ka ~head:(meth = "HEAD") flow resolved;
                if ka then `KeepAlive else `Close
-             with Invalid_header msg -> send_invalid_header_error msg)
+             with Invalid_header msg -> send_invalid_header_error msg))
   in
   let timed_http_request meth path hdrs query_params =
     let result = ref `Close in
@@ -1166,6 +1220,7 @@ let handle_connection_with ~dispatcher flow _addr =
           else `Handled (timed_http_request meth path hdrs query_params)
         with
         | Body_too_large -> refuse 413 "Payload Too Large"
+        | Body_budget_exceeded -> refuse 503 "Service Unavailable"
         | Headers_too_large -> refuse 431 "Request Header Fields Too Large")
     in
     match outcome with

@@ -4,13 +4,9 @@ open Types
 
 (* ── Exceptions ──────────────────────────────────────────────────── *)
 
-(** Raised when a request body exceeds the configured maximum size. *)
 exception Body_too_large
-
-(** Raised when request headers exceed the allowed count or byte size. *)
+exception Body_budget_exceeded
 exception Headers_too_large
-
-(** Raised when a response header name or value contains invalid characters. *)
 exception Invalid_header of string
 
 (* ── Request parsing ─────────────────────────────────────────────── *)
@@ -52,7 +48,7 @@ let parse_headers reader =
   in
   go [] 0 0
 
-let read_chunked_body ~max_body_size reader =
+let read_chunked_body ~max_body_size ?on_reserve reader =
   let buf = Buffer.create 4096 in
   let total = ref 0 in
   let rec loop () =
@@ -65,21 +61,25 @@ let read_chunked_body ~max_body_size reader =
     match int_of_string_opt ("0x" ^ String.trim size_str) with
     | None | Some 0 -> Buffer.contents buf
     | Some n ->
-        total := !total + n;
-        if !total > max_body_size then raise Body_too_large;
-        Buffer.add_string buf (Eio.Buf_read.take n reader);
-        (try ignore (read_line_crlf reader) with _ -> ());
-        loop ()
+        if n < 0 then Buffer.contents buf
+        else begin
+          total := !total + n;
+          if !total > max_body_size then raise Body_too_large;
+          (match on_reserve with Some f -> f n | None -> ());
+          Buffer.add_string buf (Eio.Buf_read.take n reader);
+          (try ignore (read_line_crlf reader) with _ -> ());
+          loop ()
+        end
   in
   loop ()
 
-let read_body ~max_body_size reader headers =
+let read_body ~max_body_size ?on_reserve reader headers =
   let is_chunked =
     match List.assoc_opt "transfer-encoding" headers with
     | Some v -> String.lowercase_ascii (String.trim v) = "chunked"
     | None -> false
   in
-  if is_chunked then read_chunked_body ~max_body_size reader
+  if is_chunked then read_chunked_body ~max_body_size ?on_reserve reader
   else
     match List.assoc_opt "content-length" headers with
     | None -> ""
@@ -89,7 +89,10 @@ let read_body ~max_body_size reader headers =
         | Some len ->
             if len <= 0 then ""
             else if len > max_body_size then raise Body_too_large
-            else Eio.Buf_read.take len reader)
+            else begin
+              (match on_reserve with Some f -> f len | None -> ());
+              Eio.Buf_read.take len reader
+            end)
 
 (* ── Response writing ────────────────────────────────────────────── *)
 
