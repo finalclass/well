@@ -334,11 +334,12 @@ let test_fiber_isolated_request_id () =
        | Some r -> r.status = 200 && r.body = "rid-alpha:rid-alpha"
        | None -> false))
 
-let test_timeout_keeps_slot_until_worker_finishes () =
+let test_timeout_preserves_started_handler_and_cancels_prestart () =
   let worker_started = Atomic.make false in
   let release_worker = Atomic.make false in
   let worker_finished = Atomic.make false in
-  Well.max_concurrent_requests 1;
+  let prestart_ran = Atomic.make false in
+  Well.max_concurrent_requests 0;
   Well.request_timeout 0.15;
   Well.get "/timeout/sync" (fun _ ->
     Atomic.set worker_started true;
@@ -346,35 +347,35 @@ let test_timeout_keeps_slot_until_worker_finishes () =
       Unix.sleepf 0.01
     done;
     Atomic.set worker_finished true;
-    Well.text "late");
-  Well.get "/timeout/probe" (fun _ -> Well.text "probe");
+    Well.text "completed");
+  Well.get "/timeout/prestart" (fun _ ->
+    Atomic.set prestart_ran true;
+    Well.text "ran");
   Fun.protect
     ~finally:(fun () ->
       Well.max_concurrent_requests 0;
       Well.request_timeout 30.0)
     (fun () ->
-      run_with_server ~workers:2 (fun port ->
+      run_with_server ~workers:1 (fun port ->
         let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
         Eio.Switch.run @@ fun sw ->
-        let timed_out = Well.fetch (url "/timeout/sync") in
-        check "timed-out sync handler returns 408" (timed_out.status = 408);
-        check "sync worker is still running after 408"
-          (Atomic.get worker_started && not (Atomic.get worker_finished));
-        let probe_done = Atomic.make false in
-        let probe_resp = ref None in
+        let sync_resp = ref None in
         Eio.Fiber.fork ~sw (fun () ->
-          probe_resp := Some (Well.fetch (url "/timeout/probe"));
-          Atomic.set probe_done true);
-        Well.Env.sleep 0.08;
-        check "CPU slot stays occupied after 408 until worker finishes"
-          (not (Atomic.get probe_done));
+          sync_resp := Some (Well.fetch (url "/timeout/sync")));
+        check "sync handler started on single worker"
+          (await_until ~timeout:2.0 (fun () -> Atomic.get worker_started));
+        let queued = Well.fetch (url "/timeout/prestart") in
+        check "queued request cancelled before start returns 408" (queued.status = 408);
+        check "started sync handler has not produced premature 408 while still running"
+          (!sync_resp = None && not (Atomic.get worker_finished));
         Atomic.set release_worker true;
-        check "worker finishes after release"
-          (await_until ~timeout:2.0 (fun () -> Atomic.get worker_finished));
-        check "probe runs once timed-out worker actually completes"
-          (await_until ~timeout:2.0 (fun () -> Atomic.get probe_done));
-        check "probe succeeded with 200"
-          (match !probe_resp with Some r -> r.status = 200 && r.body = "probe" | None -> false)))
+        check "started sync handler finishes without premature 408"
+          (await_until ~timeout:2.0 (fun () ->
+            match !sync_resp with
+            | Some r -> r.status = 200 && r.body = "completed"
+            | None -> false));
+        check "pre-start cancelled handler never executed"
+          (not (Atomic.get prestart_ran))))
 
 let test_sync_stream_producer_does_not_block_accept () =
   let stream_started = Atomic.make false in
@@ -622,21 +623,48 @@ let test_every_and_main_domain_cpu_do_not_block_http () =
            String.starts_with ~prefix:"HTTP/1.1 200 OK" raw && during_every && dt < 0.6
        | None -> false))
 
-let test_yielding_releases_cpu_slot () =
-  check "default_max_concurrent_requests scales with workers * 8"
-    (Well.default_max_concurrent_requests ~workers:2 = 16
-     && Well.default_max_concurrent_requests ~workers:1 = 8);
-  let entered = Atomic.make false in
-  let release = Atomic.make false in
+let test_yielding_sleep_fiber_both_and_stream_slots () =
+  let yield_entered = Atomic.make false in
+  let release_yield = Atomic.make false in
+  let sleep_entered = Atomic.make 0 in
+  let both_entered = Atomic.make false in
+  let release_both = Atomic.make false in
+  let stream_entered = Atomic.make false in
+  let release_stream = Atomic.make false in
   Well.max_concurrent_requests 1;
-  Well.get "/yield/wait" (fun _ ->
+  Well.get "/slot/yield" (fun _ ->
     Well.yielding (fun () ->
-      Atomic.set entered true;
-      while not (Atomic.get release) do
+      Well.Env.sleep 0.02;
+      Atomic.set yield_entered true;
+      while not (Atomic.get release_yield) do
         Unix.sleepf 0.01
       done);
     Well.text "yielded");
-  Well.get "/yield/fast" (fun _ -> Well.text "fast");
+  Well.get "/slot/both" (fun _ ->
+    let child_done = ref false in
+    Eio.Fiber.both
+      (fun () ->
+        Well.yielding (fun () -> Well.Env.sleep 0.02);
+        child_done := true)
+      (fun () ->
+        Well.yielding (fun () ->
+          Atomic.set both_entered true;
+          while not (Atomic.get release_both) do
+            Unix.sleepf 0.01
+          done));
+    Well.text (if !child_done then "both-ok" else "both-bad"));
+  Well.get "/slot/stream" (fun _ ->
+    Well.stream ~content_type:"text/plain" (fun write ->
+      Atomic.set stream_entered true;
+      while not (Atomic.get release_stream) do
+        Unix.sleepf 0.01
+      done;
+      write "stream-ok"));
+  Well.get "/slot/sleep" (fun _ ->
+    ignore (Atomic.fetch_and_add sleep_entered 1);
+    Well.Env.sleep 2.0;
+    Well.text "slept");
+  Well.get "/slot/fast" (fun _ -> Well.text "fast");
   Fun.protect
     ~finally:(fun () -> Well.max_concurrent_requests 0)
     (fun () ->
@@ -645,23 +673,81 @@ let test_yielding_releases_cpu_slot () =
         Eio.Switch.run @@ fun sw ->
         let wait_resp = ref None in
         Eio.Fiber.fork ~sw (fun () ->
-          wait_resp := Some (Well.fetch (url "/yield/wait")));
-        check "Well.yielding handler entered wait"
-          (await_until ~timeout:3.0 (fun () -> Atomic.get entered));
+          wait_resp := Some (Well.fetch (url "/slot/yield")));
+        check "Well.yielding handler entered wait after inner Env.sleep"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get yield_entered));
+        let fast1 =
+          try Some (Well.Env.with_timeout 2.0 (fun () -> Well.fetch (url "/slot/fast")))
+          with Eio.Time.Timeout -> None
+        in
+        check "Well.yielding keeps CPU slot free across internal Eio.Time.sleep until section ends"
+          (match fast1 with
+           | Some r -> r.status = 200 && r.body = "fast" && not (Atomic.get release_yield)
+           | None -> false);
+        Atomic.set release_yield true;
+        check "Well.yielding handler completed after release"
+          (await_until ~timeout:3.0 (fun () ->
+            match !wait_resp with Some r -> r.status = 200 && r.body = "yielded" | None -> false));
+        let both_resp = ref None in
+        Eio.Fiber.fork ~sw (fun () ->
+          both_resp := Some (Well.fetch (url "/slot/both")));
+        check "Fiber.both handler entered wait"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get both_entered));
+        let fast2 =
+          try Some (Well.Env.with_timeout 2.0 (fun () -> Well.fetch (url "/slot/fast")))
+          with Eio.Time.Timeout -> None
+        in
+        check "Fiber.both child fiber does not corrupt parent CPU slot"
+          (match fast2 with
+           | Some r -> r.status = 200 && r.body = "fast" && not (Atomic.get release_both)
+           | None -> false);
+        Atomic.set release_both true;
+        check "Fiber.both handler completed cleanly"
+          (await_until ~timeout:3.0 (fun () ->
+            match !both_resp with Some r -> r.status = 200 && r.body = "both-ok" | None -> false));
+        let stream_resp = ref None in
+        Eio.Fiber.fork ~sw (fun () ->
+          stream_resp := Some (Well.fetch (url "/slot/stream")));
+        check "stream producer started"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get stream_entered));
+        let fast3 =
+          try Some (Well.Env.with_timeout 2.0 (fun () -> Well.fetch (url "/slot/fast")))
+          with Eio.Time.Timeout -> None
+        in
+        check "stream write runs outside CPU slot when limit=1"
+          (match fast3 with
+           | Some r -> r.status = 200 && r.body = "fast" && not (Atomic.get release_stream)
+           | None -> false);
+        Atomic.set release_stream true;
+        check "stream response finished cleanly"
+          (await_until ~timeout:3.0 (fun () ->
+            match !stream_resp with Some r -> r.status = 200 && r.body = "stream-ok" | None -> false)));
+      Well.max_concurrent_requests 2;
+      run_with_server ~workers:2 (fun port ->
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        Eio.Switch.run @@ fun sw ->
+        let sleep_resps = Array.make 3 None in
+        for i = 0 to 2 do
+          Eio.Fiber.fork ~sw (fun () ->
+            sleep_resps.(i) <- Some (Well.fetch (url "/slot/sleep")))
+        done;
+        check "3 handlers entered Well.Env.sleep 2.0 under limit=2"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get sleep_entered = 3));
         let t0 = Unix.gettimeofday () in
-        let fast =
-          try Some (Well.Env.with_timeout 2.0 (fun () -> Well.fetch (url "/yield/fast")))
+        let fast4 =
+          try Some (Well.Env.with_timeout 1.5 (fun () -> Well.fetch (url "/slot/fast")))
           with Eio.Time.Timeout -> None
         in
         let dt = Unix.gettimeofday () -. t0 in
-        check "fast request runs while Well.yielding releases the only CPU slot"
-          (match fast with
-           | Some r -> r.status = 200 && r.body = "fast" && dt < 1.5
+        check "3x Well.Env.sleep 2.0 under limit=2 do not block fast request"
+          (match fast4 with
+           | Some r -> r.status = 200 && r.body = "fast" && dt < 1.0
            | None -> false);
-        Atomic.set release true;
-        check "Well.yielding handler completed after release"
-          (await_until ~timeout:3.0 (fun () ->
-            match !wait_resp with Some r -> r.status = 200 && r.body = "yielded" | None -> false))))
+        check "all 3 sleeping handlers completed"
+          (await_until ~timeout:4.0 (fun () ->
+            Array.for_all
+              (function Some r -> r.Well.status = 200 && r.body = "slept" | None -> false)
+              sleep_resps))))
 
 let test_request_timeout_cancels_cooperative_handler () =
   let entered = Atomic.make false in
@@ -731,7 +817,7 @@ let test_dg_heavy_cpu_alongside_fast_on_two_domains () =
   let release_heavy = Atomic.make false in
   let poll_entered = Atomic.make 0 in
   let poll_promise = ref None in
-  Well.max_concurrent_requests (Well.default_max_concurrent_requests ~workers:2);
+  Well.max_concurrent_requests 0;
   Well.keep_alive_timeout 5.0;
   Well.get "/dg/heavy" (fun _ ->
     Atomic.set heavy_entered true;
@@ -800,12 +886,12 @@ let test_dg_heavy_cpu_alongside_fast_on_two_domains () =
 
 let () =
   test_invalid_config ();
-  test_yielding_releases_cpu_slot ();
+  test_yielding_sleep_fiber_both_and_stream_slots ();
   test_fiber_isolated_request_id ();
   test_every_and_main_domain_cpu_do_not_block_http ();
   test_default_pool_keepalive_and_longpoll ();
   test_configurable_concurrency_limit ();
-  test_timeout_keeps_slot_until_worker_finishes ();
+  test_timeout_preserves_started_handler_and_cancels_prestart ();
   test_request_timeout_cancels_cooperative_handler ();
   test_exception_and_cancelled_release_resources ();
   test_sync_stream_producer_does_not_block_accept ();

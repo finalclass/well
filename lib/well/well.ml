@@ -587,8 +587,8 @@ let ws_max_frame_size n =
 let _max_connections = ref 10_000
 let _max_connections_per_ip = ref 100
 let _max_requests_per_connection = ref 1_000
-let _max_concurrent_requests : int option ref =
-  ref (Option.map (max 0) (Config.get_int_opt "well.max_concurrent_requests"))
+let _max_concurrent_requests =
+  ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
 let _max_body_memory =
   ref
     (max 1
@@ -610,12 +610,9 @@ let max_requests_per_connection n =
   if n < 1 then invalid_arg "Well.max_requests_per_connection: must be positive";
   _max_requests_per_connection := n
 
-let default_max_concurrent_requests ~workers =
-  max 1 workers * 8
-
 let max_concurrent_requests n =
   if n < 0 then invalid_arg "Well.max_concurrent_requests: must be non-negative";
-  _max_concurrent_requests := Some n
+  _max_concurrent_requests := n
 
 let max_body_memory n =
   if n < 1 then invalid_arg "Well.max_body_memory: must be positive";
@@ -734,30 +731,66 @@ exception Request_aborted
 
 type job_state = Pending | Started | Cancelled_before_start
 
+type slot_runner = { run : 'a. (unit -> 'a) -> 'a }
+
 type worker_dispatcher = {
   run_request :
-    'a. ?on_finish:(unit -> unit) -> (bool Atomic.t -> 'a) -> 'a;
+    'a. ?on_finish:(unit -> unit) -> timeout:float -> (slot_runner -> 'a) -> 'a;
   run_background :
     'a. (unit -> 'a) -> 'a;
 }
 
-let _cpu_slot_ops : ((unit -> unit) * (unit -> unit)) Eio.Fiber.key =
+type cpu_slot_binding = {
+  owner_ctx : Eio.Private.Fiber_context.t;
+  alive : bool ref;
+  yield_depth : int ref;
+  release : unit -> unit;
+  acquire : unit -> unit;
+  is_cancelled : unit -> bool;
+}
+
+let _cpu_slot_ops : cpu_slot_binding Eio.Fiber.key =
   Eio.Fiber.create_key ()
 
 let yielding f =
-  match try Eio.Fiber.get _cpu_slot_ops with _ -> None with
-  | None -> f ()
-  | Some (release, acquire) ->
-      release ();
+  match
+    try Some (Eio.Fiber.get _cpu_slot_ops, Effect.perform Eio.Private.Effects.Get_context)
+    with Effect.Unhandled _ -> None
+  with
+  | Some (Some b, ctx) when b.owner_ctx == ctx && !(b.alive) ->
+      incr b.yield_depth;
+      b.release ();
       Fun.protect
         ~finally:(fun () ->
-          try acquire () with Eio.Cancel.Cancelled _ -> ())
+          decr b.yield_depth;
+          if !(b.yield_depth) = 0 && !(b.alive) && not (b.is_cancelled ()) then
+            b.acquire ())
         f
+  | _ -> f ()
+
+let is_passthrough_effect (type a) (eff : a Effect.t) =
+  match eff with
+  | Eio.Private.Effects.Get_context -> true
+  | Eio.Private.Effects.Fork _ -> true
+  | Eio_unix.Private.Get_monotonic_clock -> true
+  | Eio_unix.Private.Pipe _ -> true
+  | Eio_unix.Net.Import_socket_stream _ -> true
+  | Eio_unix.Net.Import_socket_listening _ -> true
+  | Eio_unix.Net.Import_socket_datagram _ -> true
+  | Eio_unix.Net.Socketpair_stream _ -> true
+  | Eio_unix.Net.Socketpair_datagram _ -> true
+  | _ -> false
 
 let with_cpu_slot sem fn =
+  let owner_ctx = Effect.perform Eio.Private.Effects.Get_context in
+  let alive = ref true in
   let held = ref false in
+  let yield_depth = ref 0 in
+  let is_cancelled () =
+    Eio.Private.Fiber_context.get_error owner_ctx <> None
+  in
   let acquire () =
-    if not !held then begin
+    if !alive && not !held then begin
       Eio.Semaphore.acquire sem;
       held := true
     end
@@ -768,74 +801,106 @@ let with_cpu_slot sem fn =
       Eio.Semaphore.release sem
     end
   in
+  let reacquire () =
+    if !alive && !yield_depth = 0 && not (is_cancelled ()) then
+      acquire ()
+  in
+  let binding = { owner_ctx; alive; yield_depth; release; acquire; is_cancelled } in
   acquire ();
-  Fun.protect ~finally:release (fun () ->
-    Eio.Fiber.with_binding _cpu_slot_ops (release, acquire) (fun () ->
-      Effect.Deep.match_with fn ()
-        { retc = (fun v -> v);
-          exnc = (fun exn -> raise exn);
-          effc = fun (type a) (eff : a Effect.t) ->
-            match eff with
-            | Eio.Private.Effects.Suspend s ->
+  Fun.protect
+    ~finally:(fun () ->
+      alive := false;
+      release ())
+    (fun () ->
+      Eio.Fiber.with_binding _cpu_slot_ops binding (fun () ->
+        Effect.Deep.match_with fn ()
+          { retc = (fun v -> v);
+            exnc = (fun exn -> raise exn);
+            effc = fun (type a) (eff : a Effect.t) ->
+              if is_passthrough_effect eff then None
+              else
                 Some (fun (k : (a, _) Effect.Deep.continuation) ->
                   release ();
-                  match Effect.perform (Eio.Private.Effects.Suspend s) with
+                  match Effect.perform eff with
                   | v -> (
-                      match acquire () with
+                      match reacquire () with
                       | () -> Effect.Deep.continue k v
                       | exception exn -> Effect.Deep.discontinue k exn)
-                  | exception exn ->
-                      Effect.Deep.discontinue k exn)
-            | _ -> None }))
+                  | exception (Eio.Cancel.Cancelled _ as exn) ->
+                      Effect.Deep.discontinue k exn
+                  | exception exn -> (
+                      match reacquire () with
+                      | () -> Effect.Deep.discontinue k exn
+                      | exception cancel_exn -> Effect.Deep.discontinue k cancel_exn)) }))
+
+let noop_slot_runner = { run = (fun f -> f ()) }
 
 let direct_dispatcher = {
-  run_request = (fun ?on_finish fn ->
-    let aborted = Atomic.make false in
+  run_request = (fun ?on_finish ~timeout fn ->
     Fun.protect
       ~finally:(fun () -> match on_finish with Some f -> f () | None -> ())
-      (fun () -> fn aborted));
+      (fun () ->
+        if timeout > 0.0 then
+          _with_ka_timeout timeout (fun () -> fn noop_slot_runner)
+        else fn noop_slot_runner));
   run_background = (fun fn -> fn ());
 }
 
-let make_request_dispatcher ~domain_count ~pool =
-  let sem =
-    let limit =
-      match !_max_concurrent_requests with
-      | Some n -> n
-      | None -> default_max_concurrent_requests ~workers:domain_count
-    in
-    if limit > 0 then Some (Eio.Semaphore.make limit) else None
+let make_request_dispatcher ~pool =
+  let slot_runner =
+    let limit = !_max_concurrent_requests in
+    if limit > 0 then
+      let sem = Eio.Semaphore.make limit in
+      { run = (fun f -> with_cpu_slot sem f) }
+    else noop_slot_runner
   in
-  let run_request ?on_finish fn =
+  let run_request ?on_finish ~timeout fn =
     let state = Atomic.make Pending in
-    let aborted = Atomic.make false in
-    let aborted_p, aborted_r = Eio.Promise.create () in
+    let started_p, started_r = Eio.Promise.create () in
     let release_all () =
       (match on_finish with Some f -> f () | None -> ());
       Drain.release ()
     in
     Drain.acquire ();
-    Fun.protect
-      ~finally:(fun () ->
-        Atomic.set aborted true;
-        Eio.Promise.resolve aborted_r ();
-        if Atomic.compare_and_set state Pending Cancelled_before_start then
-          release_all ())
-      (fun () ->
-        Eio.Executor_pool.submit_exn pool ~weight:0.0 (fun () ->
-          if Atomic.compare_and_set state Pending Started then
-            Fun.protect ~finally:release_all (fun () ->
-              if Atomic.get aborted then raise Request_aborted;
+    let worker_body () =
+      if Atomic.compare_and_set state Pending Started then begin
+        Eio.Promise.resolve started_r ();
+        Fun.protect ~finally:release_all (fun () ->
+          if timeout > 0.0 then
+            _with_ka_timeout timeout (fun () -> fn slot_runner)
+          else fn slot_runner)
+      end else
+        raise Request_aborted
+    in
+    let submit () =
+      if timeout <= 0.0 then
+        Eio.Executor_pool.submit_exn pool ~weight:0.0 worker_body
+      else
+        Eio.Fiber.first
+          (fun () ->
+            let timed_out =
               Eio.Fiber.first
                 (fun () ->
-                  Eio.Promise.await aborted_p;
-                  raise Request_aborted)
+                  Eio.Promise.await started_p;
+                  false)
                 (fun () ->
-                  match sem with
-                  | None -> fn aborted
-                  | Some s -> with_cpu_slot s (fun () -> fn aborted)))
-          else
-            raise Request_aborted))
+                  Env.sleep timeout;
+                  true)
+            in
+            if timed_out && Atomic.compare_and_set state Pending Cancelled_before_start then begin
+              release_all ();
+              raise Eio.Time.Timeout
+            end else
+              let never_p, _ = Eio.Promise.create () in
+              Eio.Promise.await never_p)
+          (fun () ->
+            Eio.Executor_pool.submit_exn pool ~weight:0.0 worker_body)
+    in
+    try submit ()
+    with exn ->
+      if Atomic.compare_and_set state Pending Cancelled_before_start then
+        release_all ();
+      raise exn
   in
   let run_background fn =
     let state = Atomic.make Pending in
@@ -977,7 +1042,20 @@ let handle_connection_with ~dispatcher flow _addr =
           raise Body_budget_exceeded;
         body_reserved := next_total
       in
-      let body = read_body ~on_reserve:reserve_body reader hdrs in
+      let req_timeout = !_request_timeout in
+      let body =
+        if req_timeout > 0.0 then
+          _with_ka_timeout req_timeout (fun () ->
+            read_body ~on_reserve:reserve_body reader hdrs)
+        else
+          read_body ~on_reserve:reserve_body reader hdrs
+      in
+      let remaining_timeout =
+        if req_timeout > 0.0 then begin
+          let rem = req_timeout -. (Unix.gettimeofday () -. t0) in
+          if rem <= 0.0 then raise Eio.Time.Timeout else rem
+        end else 0.0
+      in
       let is_cap_path =
         let p = path in
         String.length p >= 6 && String.sub p 0 6 = "/_cap/"
@@ -1124,89 +1202,95 @@ let handle_connection_with ~dispatcher flow _addr =
       in
       let reply =
         ownership_transferred := true;
-        dispatcher.run_request ~on_finish:release_admission (fun aborted ->
-          let resp =
-            Middleware.with_request_id req_id (fun () ->
-              try pipeline req
-              with
-              | Eio.Cancel.Cancelled _ as exn -> raise exn
-              | exn -> safe_500 exn "handler")
-          in
-          Telemetry.incr_requests ();
-          let dt_us = int_of_float ((Unix.gettimeofday () -. t0) *. 1e6) in
-          Telemetry.add_latency_us dt_us;
-          let class_, route = !hit in
-          let http_status = response_status resp in
-          Metrics.observe_http ~class_ ~meth ~route ~status:http_status ~us:dt_us;
-          let content_type = String.lowercase_ascii (response_content_type resp) in
-          let document =
-            class_ = "app"
-            && http_status >= 200
-            && http_status < 300
-            && (let rec contains s sub i =
-                  let sl = String.length s and nl = String.length sub in
-                  if i + nl > sl then false
-                  else if String.sub s i nl = sub then true
-                  else contains s sub (i + 1)
+        dispatcher.run_request ~on_finish:release_admission ~timeout:remaining_timeout
+          (fun slot_runner ->
+            let prepared =
+              slot_runner.run (fun () ->
+                let resp =
+                  Middleware.with_request_id req_id (fun () ->
+                    try pipeline req
+                    with
+                    | Eio.Cancel.Cancelled _ as exn -> raise exn
+                    | exn -> safe_500 exn "handler")
                 in
-                contains content_type "text/html" 0)
-          in
-          if document then begin
-            try
-              let session_id =
-                match parse_session_id hdrs with
-                | Some sid -> Some sid
-                | None ->
-                    match response_header "set-cookie" resp with
-                    | None -> None
-                    | Some cookie ->
-                        let pair =
-                          match String.index_opt cookie ';' with
-                          | Some i -> String.sub cookie 0 i
-                          | None -> cookie
-                        in
-                        let pair = String.trim pair in
-                        let prefix = "well_session=" in
-                        let n = String.length prefix in
-                        if String.length pair >= n && String.sub pair 0 n = prefix then
-                          Some (String.trim (String.sub pair n (String.length pair - n)))
-                        else None
-              in
-              begin
-                match session_id with
-                | None -> ()
-                | Some sid ->
-                    let here = meth ^ " " ^ route in
-                    let from_route =
-                      match Session_store.get ~session_id:sid ~key:"_well_doc" with
-                      | Some previous -> previous
-                      | None -> Metrics.entry
+                Telemetry.incr_requests ();
+                let dt_us = int_of_float ((Unix.gettimeofday () -. t0) *. 1e6) in
+                Telemetry.add_latency_us dt_us;
+                let class_, route = !hit in
+                let http_status = response_status resp in
+                Metrics.observe_http ~class_ ~meth ~route ~status:http_status ~us:dt_us;
+                let content_type = String.lowercase_ascii (response_content_type resp) in
+                let document =
+                  class_ = "app"
+                  && http_status >= 200
+                  && http_status < 300
+                  && (let rec contains s sub i =
+                        let sl = String.length s and nl = String.length sub in
+                        if i + nl > sl then false
+                        else if String.sub s i nl = sub then true
+                        else contains s sub (i + 1)
+                      in
+                      contains content_type "text/html" 0)
+                in
+                if document then begin
+                  try
+                    let session_id =
+                      match parse_session_id hdrs with
+                      | Some sid -> Some sid
+                      | None ->
+                          match response_header "set-cookie" resp with
+                          | None -> None
+                          | Some cookie ->
+                              let pair =
+                                match String.index_opt cookie ';' with
+                                | Some i -> String.sub cookie 0 i
+                                | None -> cookie
+                              in
+                              let pair = String.trim pair in
+                              let prefix = "well_session=" in
+                              let n = String.length prefix in
+                              if String.length pair >= n && String.sub pair 0 n = prefix then
+                                Some (String.trim (String.sub pair n (String.length pair - n)))
+                              else None
                     in
-                    Metrics.observe_flow ~from_route ~to_route:here;
-                    Session_store.set ~session_id:sid ~key:"_well_doc" ~value:here
-              end
-            with
-            | Eio.Cancel.Cancelled _ as exn -> raise exn
-            | exn ->
-                Log.log ~level:"error" "metrics flow: %s" (Printexc.to_string exn)
-          end;
-          match extract_stream resp with
-          | Some (cfg, extra_hdrs) ->
-              if Atomic.get aborted || not (Atomic.compare_and_set flow_claimed false true) then
-                `Aborted
-              else
-                (try
-                   write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
-                   `Streamed
-                 with Invalid_header msg ->
-                   ignore (send_invalid_header_error msg);
-                   `Streamed)
-          | None ->
-              let resolved = Compress.maybe_compress hdrs (resolve resp) in
-              let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
-              if resolved.r_status >= 500 then Telemetry.incr_errors ();
-              if Atomic.get aborted then `Aborted
-              else `Buffered_reply resolved)
+                    begin
+                      match session_id with
+                      | None -> ()
+                      | Some sid ->
+                          let here = meth ^ " " ^ route in
+                          let from_route =
+                            match Session_store.get ~session_id:sid ~key:"_well_doc" with
+                            | Some previous -> previous
+                            | None -> Metrics.entry
+                          in
+                          Metrics.observe_flow ~from_route ~to_route:here;
+                          Session_store.set ~session_id:sid ~key:"_well_doc" ~value:here
+                    end
+                  with
+                  | Eio.Cancel.Cancelled _ as exn -> raise exn
+                  | exn ->
+                      Log.log ~level:"error" "metrics flow: %s" (Printexc.to_string exn)
+                end;
+                match extract_stream resp with
+                | Some (cfg, extra_hdrs) -> `Stream (cfg, extra_hdrs)
+                | None ->
+                    let resolved = Compress.maybe_compress hdrs (resolve resp) in
+                    let resolved = { resolved with r_headers = ("X-Request-ID", req_id) :: resolved.r_headers } in
+                    if resolved.r_status >= 500 then Telemetry.incr_errors ();
+                    `Buffered_reply resolved)
+            in
+            match prepared with
+            | `Stream (cfg, extra_hdrs) ->
+                if not (Atomic.compare_and_set flow_claimed false true) then
+                  `Aborted
+                else
+                  (try
+                     write_stream_response ~head:(meth = "HEAD") flow cfg (("X-Request-ID", req_id) :: extra_hdrs);
+                     `Streamed
+                   with Invalid_header msg ->
+                     ignore (send_invalid_header_error msg);
+                     `Streamed)
+            | `Buffered_reply resolved -> `Buffered_reply resolved)
       in
       let wants_close = client_wants_close hdrs in
       match reply with
@@ -1224,8 +1308,7 @@ let handle_connection_with ~dispatcher flow _addr =
     let result = ref `Close in
     let flow_claimed = Atomic.make false in
     (try
-       _with_ka_timeout !_request_timeout (fun () ->
-         result := handle_http_request ~flow_claimed meth path hdrs query_params)
+       result := handle_http_request ~flow_claimed meth path hdrs query_params
      with
      | Keep_alive_timeout | Eio__Time.Timeout ->
          if Atomic.compare_and_set flow_claimed false true then begin
@@ -1643,7 +1726,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       Eio.Executor_pool.create ~sw ~domain_count
         (Env.domain_mgr ())
     in
-    let dispatcher = make_request_dispatcher ~domain_count ~pool in
+    let dispatcher = make_request_dispatcher ~pool in
     _start_every ~sw ~run_every:dispatcher.run_background;
     Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background;
     (try Unix.mkdir "data" 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
@@ -1808,7 +1891,7 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   let pool =
     Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
   in
-  let dispatcher = make_request_dispatcher ~domain_count ~pool in
+  let dispatcher = make_request_dispatcher ~pool in
   _start_every ~sw ~run_every:dispatcher.run_background;
   Metrics.start_background_flusher ~sw ~run_in_pool:dispatcher.run_background;
   let listening_p, listening_r = Eio.Promise.create () in

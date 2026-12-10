@@ -156,17 +156,19 @@ let repeated_signal_skips_the_drain server =
   check "a forced stop exits cleanly" (status = Unix.WEXITED 0);
   check "a forced stop does not wait for the request" (seconds < 5.0)
 
-let timed_out_pool_worker_drains_before_exit server =
+let cpu_pool_worker_drains_before_exit server =
   let pid, port, directory = start ~request_timeout:0.2 server ~timeout:20.0 in
   let sock = Option.get (connect port) in
   send sock (request "/cpu/0.8");
-  let response = read_all sock in
+  Unix.sleepf 0.25;
   Unix.kill pid Sys.sigterm;
+  let response = read_all sock in
   let status, seconds = stopped pid in
-  check "timed-out cpu handler returns 408" (contains ~needle:"408" response);
-  check "drain waits for timed-out pool worker to finish before exit"
+  check "started cpu handler finishes without premature 408"
+    (contains ~needle:"200 OK" response && contains ~needle:"cpu-done" response);
+  check "drain waits for cpu pool worker to finish before exit"
     (lines directory "cpu-start" = 1 && lines directory "cpu-end" = 1);
-  check "server exits cleanly after timed-out worker drains"
+  check "server exits cleanly after cpu worker drains"
     (status = Unix.WEXITED 0 && seconds < 5.0)
 
 let () =
@@ -176,7 +178,7 @@ let () =
     else path
   in
   work_in_progress_finishes server;
-  timed_out_pool_worker_drains_before_exit server;
+  cpu_pool_worker_drains_before_exit server;
   drain_gives_up_after_the_timeout server;
   repeated_signal_skips_the_drain server;
   Printf.printf "drain tests: %d passed, %d failed\n%!" !pass !fail;
