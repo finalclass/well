@@ -592,8 +592,50 @@ let test_every_and_main_domain_cpu_do_not_block_http () =
            String.starts_with ~prefix:"HTTP/1.1 200 OK" raw && dt < 0.6
        | None -> false))
 
+let test_yielding_releases_cpu_slot () =
+  check "default_max_concurrent_requests scales with workers * 8"
+    (Well.default_max_concurrent_requests ~workers:2 = 16
+     && Well.default_max_concurrent_requests ~workers:1 = 8);
+  let entered = Atomic.make false in
+  let release = Atomic.make false in
+  Well.max_concurrent_requests 1;
+  Well.get "/yield/wait" (fun _ ->
+    Well.yielding (fun () ->
+      Atomic.set entered true;
+      while not (Atomic.get release) do
+        Unix.sleepf 0.01
+      done);
+    Well.text "yielded");
+  Well.get "/yield/fast" (fun _ -> Well.text "fast");
+  Fun.protect
+    ~finally:(fun () -> Well.max_concurrent_requests 0)
+    (fun () ->
+      run_with_server ~workers:2 (fun port ->
+        let url path = Printf.sprintf "http://127.0.0.1:%d%s" port path in
+        Eio.Switch.run @@ fun sw ->
+        let wait_resp = ref None in
+        Eio.Fiber.fork ~sw (fun () ->
+          wait_resp := Some (Well.fetch (url "/yield/wait")));
+        check "Well.yielding handler entered wait"
+          (await_until ~timeout:3.0 (fun () -> Atomic.get entered));
+        let t0 = Unix.gettimeofday () in
+        let fast =
+          try Some (Well.Env.with_timeout 2.0 (fun () -> Well.fetch (url "/yield/fast")))
+          with Eio.Time.Timeout -> None
+        in
+        let dt = Unix.gettimeofday () -. t0 in
+        check "fast request runs while Well.yielding releases the only CPU slot"
+          (match fast with
+           | Some r -> r.status = 200 && r.body = "fast" && dt < 1.5
+           | None -> false);
+        Atomic.set release true;
+        check "Well.yielding handler completed after release"
+          (await_until ~timeout:3.0 (fun () ->
+            match !wait_resp with Some r -> r.status = 200 && r.body = "yielded" | None -> false))))
+
 let () =
   test_invalid_config ();
+  test_yielding_releases_cpu_slot ();
   test_fiber_isolated_request_id ();
   test_every_and_main_domain_cpu_do_not_block_http ();
   test_default_pool_keepalive_and_longpoll ();

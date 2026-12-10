@@ -587,8 +587,8 @@ let ws_max_frame_size n =
 let _max_connections = ref 10_000
 let _max_connections_per_ip = ref 100
 let _max_requests_per_connection = ref 1_000
-let _max_concurrent_requests =
-  ref (max 0 (Config.get_int ~default:0 "well.max_concurrent_requests"))
+let _max_concurrent_requests : int option ref =
+  ref (Option.map (max 0) (Config.get_int_opt "well.max_concurrent_requests"))
 let _max_body_memory =
   ref
     (max 1
@@ -610,9 +610,12 @@ let max_requests_per_connection n =
   if n < 1 then invalid_arg "Well.max_requests_per_connection: must be positive";
   _max_requests_per_connection := n
 
+let default_max_concurrent_requests ~workers =
+  max 1 workers * 8
+
 let max_concurrent_requests n =
   if n < 0 then invalid_arg "Well.max_concurrent_requests: must be non-negative";
-  _max_concurrent_requests := n
+  _max_concurrent_requests := Some n
 
 let max_body_memory n =
   if n < 1 then invalid_arg "Well.max_body_memory: must be positive";
@@ -736,6 +739,19 @@ type worker_dispatcher = {
     'a. (unit -> 'a) -> 'a;
 }
 
+let _cpu_slot_ops : ((unit -> unit) * (unit -> unit)) Eio.Fiber.key =
+  Eio.Fiber.create_key ()
+
+let yielding f =
+  match try Eio.Fiber.get _cpu_slot_ops with _ -> None with
+  | None -> f ()
+  | Some (release, acquire) ->
+      release ();
+      Fun.protect
+        ~finally:(fun () ->
+          try acquire () with Eio.Cancel.Cancelled _ -> ())
+        f
+
 let with_cpu_slot sem fn =
   let held = ref false in
   let acquire () =
@@ -752,22 +768,23 @@ let with_cpu_slot sem fn =
   in
   acquire ();
   Fun.protect ~finally:release (fun () ->
-    Effect.Deep.match_with fn ()
-      { retc = (fun v -> v);
-        exnc = (fun exn -> raise exn);
-        effc = fun (type a) (eff : a Effect.t) ->
-          match eff with
-          | Eio.Private.Effects.Suspend s ->
-              Some (fun (k : (a, _) Effect.Deep.continuation) ->
-                release ();
-                match Effect.perform (Eio.Private.Effects.Suspend s) with
-                | v -> (
-                    match acquire () with
-                    | () -> Effect.Deep.continue k v
-                    | exception exn -> Effect.Deep.discontinue k exn)
-                | exception exn ->
-                    Effect.Deep.discontinue k exn)
-          | _ -> None })
+    Eio.Fiber.with_binding _cpu_slot_ops (release, acquire) (fun () ->
+      Effect.Deep.match_with fn ()
+        { retc = (fun v -> v);
+          exnc = (fun exn -> raise exn);
+          effc = fun (type a) (eff : a Effect.t) ->
+            match eff with
+            | Eio.Private.Effects.Suspend s ->
+                Some (fun (k : (a, _) Effect.Deep.continuation) ->
+                  release ();
+                  match Effect.perform (Eio.Private.Effects.Suspend s) with
+                  | v -> (
+                      match acquire () with
+                      | () -> Effect.Deep.continue k v
+                      | exception exn -> Effect.Deep.discontinue k exn)
+                  | exception exn ->
+                      Effect.Deep.discontinue k exn)
+            | _ -> None }))
 
 let direct_dispatcher = {
   run_request = (fun ?on_finish fn ->
@@ -778,9 +795,13 @@ let direct_dispatcher = {
   run_background = (fun fn -> fn ());
 }
 
-let make_request_dispatcher ~pool =
+let make_request_dispatcher ~domain_count ~pool =
   let sem =
-    let limit = !_max_concurrent_requests in
+    let limit =
+      match !_max_concurrent_requests with
+      | Some n -> n
+      | None -> default_max_concurrent_requests ~workers:domain_count
+    in
     if limit > 0 then Some (Eio.Semaphore.make limit) else None
   in
   let run_request ?on_finish fn =
@@ -1620,7 +1641,7 @@ let run ?port ?(workers = 0) ?cert ?key ?domain ?host
       Eio.Executor_pool.create ~sw ~domain_count
         (Env.domain_mgr ())
     in
-    let dispatcher = make_request_dispatcher ~pool in
+    let dispatcher = make_request_dispatcher ~domain_count ~pool in
     _start_every ~sw ~run_every:dispatcher.run_background;
     (try Unix.mkdir "data" 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     Service.start_socket ~sw ~net "data/well.sock";
@@ -1784,7 +1805,7 @@ let with_test_server ?(port = 0) ?(disable_cap = false) ?workers f =
   let pool =
     Eio.Executor_pool.create ~sw ~domain_count (Env.domain_mgr ())
   in
-  let dispatcher = make_request_dispatcher ~pool in
+  let dispatcher = make_request_dispatcher ~domain_count ~pool in
   _start_every ~sw ~run_every:dispatcher.run_background;
   let listening_p, listening_r = Eio.Promise.create () in
   Eio.Fiber.fork ~sw (fun () ->
