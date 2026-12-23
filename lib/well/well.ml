@@ -245,12 +245,9 @@ open struct
     match List.assoc_opt "x-forwarded-proto" headers with
     | None -> false
     | Some value ->
-        let first =
-          match String.index_opt value ',' with
-          | Some i -> String.sub value 0 i
-          | None -> value
-        in
-        String.lowercase_ascii (String.trim first) = "https"
+        String.split_on_char ',' value
+        |> List.exists (fun scheme ->
+             String.lowercase_ascii (String.trim scheme) = "https")
 
   let request_is_https (req : request) =
     !_tls_active || forwarded_https req.headers
@@ -270,12 +267,13 @@ open struct
     then (name, value ^ "; Secure")
     else (name, value)
 
-  let secure_headers headers = List.map secure_session_cookie_header headers
+  let secure_session_cookie_headers headers =
+    List.map secure_session_cookie_header headers
 
   let rec secure_session_cookies (resp : response) : response =
     match resp with
     | `Custom c ->
-        `Custom { c with headers = secure_headers c.headers;
+        `Custom { c with headers = secure_session_cookie_headers c.headers;
                          body = secure_session_cookies c.body }
     | `Stream s ->
         let secure_open open_stream sw =
@@ -283,9 +281,9 @@ open struct
           | Stream_reject rejected -> Stream_reject (secure_session_cookies rejected)
           | Stream_accept accepted ->
               Stream_accept { accepted with
-                              accept_headers = secure_headers accepted.accept_headers }
+                              accept_headers = secure_session_cookie_headers accepted.accept_headers }
         in
-        `Stream { s with stream_headers = secure_headers s.stream_headers;
+        `Stream { s with stream_headers = secure_session_cookie_headers s.stream_headers;
                          stream_open = Option.map secure_open s.stream_open }
     | other -> other
 end

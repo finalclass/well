@@ -59,8 +59,11 @@ let () =
   secure_once "proxy scheme is case-insensitive"
     [("x-forwarded-proto", " HTTPS ")]
     ok ;
-  secure_once "first proxy in the chain decides"
+  secure_once "proxy chain starting with HTTPS"
     [("x-forwarded-proto", "https, http")]
+    ok ;
+  secure_once "proxy appending HTTPS to a client value"
+    [("x-forwarded-proto", "http, https")]
     ok ;
   not_secure "proxy reporting HTTP" [("x-forwarded-proto", "http")] ok ;
   let signed_in = [("cookie", "well_session=browser")] in
@@ -97,7 +100,7 @@ let () =
         { Well.status= Some 302
         ; headers= []
         ; body= respond_with_cookie "well_session=fresh; Path=/" () } ) ;
-  let streamed =
+  let stream ?stream_open () =
     Well.session_middleware
       (fun _req ->
         `Stream
@@ -105,12 +108,47 @@ let () =
           ; stream_content_type= "text/plain"
           ; stream_headers= [("Set-Cookie", "well_session=fresh; Path=/")]
           ; stream_fn= (fun _ -> ())
-          ; stream_open= None } )
+          ; stream_open } )
       (request (signed_in @ behind_https_proxy))
   in
-  ( match streamed with
+  let opened stream_open =
+    match stream () ~stream_open with
+    | `Stream {stream_open= Some open_stream; _} ->
+        Eio.Switch.run (fun sw -> open_stream sw)
+    | _ -> failwith "streamed response kept its opener"
+  in
+  let secure_counts headers =
+    List.map (fun (_, value) -> secure_count value) headers
+  in
+  ( match stream () with
   | `Stream s ->
       check "streamed session cookie behind HTTPS proxy"
-        (List.map (fun (_, value) -> secure_count value) s.stream_headers = [1])
+        (secure_counts s.stream_headers = [1])
   | _ -> failwith "streamed response kept its shape" ) ;
+  ( match
+      opened (fun _sw ->
+          Well.Stream_accept
+            { accept_status= 200
+            ; accept_content_type= "text/plain"
+            ; accept_headers= [("Set-Cookie", "well_session=fresh; Path=/")]
+            ; accept_iter= (fun _ -> ()) } )
+    with
+  | Well.Stream_accept accepted ->
+      check "accepted stream session cookie behind HTTPS proxy"
+        (secure_counts accepted.accept_headers = [1])
+  | Well.Stream_reject _ -> failwith "accepted stream stayed accepted" ) ;
+  ( match
+      opened (fun _sw ->
+          Well.Stream_reject
+            (respond_with_cookie "well_session=; Path=/; Max-Age=0" ()) )
+    with
+  | Well.Stream_reject rejected ->
+      check "rejected stream session cookie behind HTTPS proxy"
+        (secure_count (only_cookie "rejected stream" (Well.resolve rejected)) = 1)
+  | Well.Stream_accept _ -> failwith "rejected stream stayed rejected" ) ;
+  Well._tls_active := true ;
+  secure_once "application session cookie over Well TLS" signed_in
+    application_cookie ;
+  secure_once "first visit over Well TLS" [] ok ;
+  Well._tls_active := false ;
   Printf.printf "session secure cookie: %d checks passed\n" !checks

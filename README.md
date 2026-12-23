@@ -107,8 +107,10 @@ connections** for all users combined. Configure `well.max_connections_per_ip`
 explicitly in `well.toml` to match your expected peak concurrency (or set `0`
 if the proxy enforces connection limits itself).
 
-The proxy should send `X-Forwarded-Proto: https` for HTTPS traffic (Caddy does
-so by default); Well then marks the `well_session` cookie `Secure`.
+The proxy should set `X-Forwarded-Proto: https` for HTTPS traffic, replacing
+any value sent by the client (Caddy does so by default). When any value in that
+header is `https`, Well marks the `well_session` cookie `Secure`; a forged value
+can only add the attribute, never remove it.
 
 ## CLI
 
