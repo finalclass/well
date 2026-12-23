@@ -240,12 +240,65 @@ type api_token_identity = Api_token.identity = {
 let api_token_auth = Api_token.configure
 let api_token_authenticated = Api_token.authenticated
 
+open struct
+  let forwarded_https headers =
+    match List.assoc_opt "x-forwarded-proto" headers with
+    | None -> false
+    | Some value ->
+        let first =
+          match String.index_opt value ',' with
+          | Some i -> String.sub value 0 i
+          | None -> value
+        in
+        String.lowercase_ascii (String.trim first) = "https"
+
+  let request_is_https (req : request) =
+    !_tls_active || forwarded_https req.headers
+
+  let is_session_cookie value =
+    String.starts_with ~prefix:"well_session=" (String.trim value)
+
+  let has_secure_attribute value =
+    String.split_on_char ';' value
+    |> List.exists (fun attribute ->
+         String.lowercase_ascii (String.trim attribute) = "secure")
+
+  let secure_session_cookie_header (name, value) =
+    if String.lowercase_ascii name = "set-cookie"
+       && is_session_cookie value
+       && not (has_secure_attribute value)
+    then (name, value ^ "; Secure")
+    else (name, value)
+
+  let secure_headers headers = List.map secure_session_cookie_header headers
+
+  let rec secure_session_cookies (resp : response) : response =
+    match resp with
+    | `Custom c ->
+        `Custom { c with headers = secure_headers c.headers;
+                         body = secure_session_cookies c.body }
+    | `Stream s ->
+        let secure_open open_stream sw =
+          match open_stream sw with
+          | Stream_reject rejected -> Stream_reject (secure_session_cookies rejected)
+          | Stream_accept accepted ->
+              Stream_accept { accepted with
+                              accept_headers = secure_headers accepted.accept_headers }
+        in
+        `Stream { s with stream_headers = secure_headers s.stream_headers;
+                         stream_open = Option.map secure_open s.stream_open }
+    | other -> other
+end
+
 let session_middleware : middleware = fun next req ->
-  match Atomic.get Api_token.verifier, Api_token.bearer req.headers with
-  | Some (verify, applies_to, authorize), Some (Ok token) when applies_to req ->
-      Api_token.run ~fresh_session:generate_session_id ~authorize next req verify token
-  | Some (_, applies_to, _), Some (Error ()) when applies_to req -> Api_token.reject ()
-  | _ -> cookie_session_middleware next req
+  let resp =
+    match Atomic.get Api_token.verifier, Api_token.bearer req.headers with
+    | Some (verify, applies_to, authorize), Some (Ok token) when applies_to req ->
+        Api_token.run ~fresh_session:generate_session_id ~authorize next req verify token
+    | Some (_, applies_to, _), Some (Error ()) when applies_to req -> Api_token.reject ()
+    | _ -> cookie_session_middleware next req
+  in
+  if request_is_https req then secure_session_cookies resp else resp
 
 (* ── Session API ─────────────────────────────────────────────────── *)
 

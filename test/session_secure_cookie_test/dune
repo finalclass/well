@@ -1,0 +1,3 @@
+(test
+ (name session_secure_cookie_test)
+ (libraries well eio eio_main))

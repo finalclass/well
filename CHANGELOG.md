@@ -114,6 +114,11 @@
   sets `Access-Control-Allow-Credentials`.
 
 ### Security
+- **Session cookie over HTTPS:** every `Set-Cookie` for `well_session`
+  (issued by Well, regenerated, or written by the application, including
+  clearing ones) carries `Secure` when the request arrived over HTTPS, either
+  through Well's own TLS or through a reverse proxy that sends
+  `X-Forwarded-Proto: https`. Plain HTTP responses stay unchanged.
 - **CSRF:** unsafe methods are rejected when `Sec-Fetch-Site` is `cross-site`
   or `same-site`, or when `Origin` is `null` / does not match `Host`, even if
   `X-Requested-With: XMLHttpRequest` is set. Same-origin XHR without a token
